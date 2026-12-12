@@ -14,7 +14,7 @@ use crate::span::Spanned;
 
 impl<'input> Lexer<'input> {
     /// Check if the current position has a forbidden document marker (`---` or `...`)
-    /// at column 0 followed by whitespace/newline/EOF (YAML spec production c-forbidden [206]).
+    /// at column 0 followed by whitespace/newline/EOF (YAML spec production `c-forbidden [206]`).
     /// Returns true if a forbidden marker was detected, and reports an error.
     fn check_forbidden_marker_in_quoted(&mut self) -> bool {
         // Only check at column 0 (indent 0, no leading spaces consumed yet)
@@ -378,12 +378,22 @@ impl<'input> Lexer<'input> {
         start: usize,
         ch: char,
     ) -> Option<Spanned<Token<'input>>> {
-        if ch == '\'' {
-            return Some(self.consume_single_quoted(start));
+        if !matches!(ch, '\'' | '"') {
+            return None;
         }
-        if ch == '"' {
-            return Some(self.consume_double_quoted(start));
+        if self.plain_continuation.is_some_and(|context| {
+            self.current_line.start > context.line_start
+                && self.current_line.indent >= context.min_indent
+        }) && self.quote_line_can_continue_plain()
+        {
+            // YAML 1.2 ns-plain-char permits quotes after the first character.
+            // Tokenize as plain text so unmatched quotes and backslashes remain literal.
+            return Some(self.consume_plain_scalar(start));
         }
-        None
+        Some(if ch == '\'' {
+            self.consume_single_quoted(start)
+        } else {
+            self.consume_double_quoted(start)
+        })
     }
 }

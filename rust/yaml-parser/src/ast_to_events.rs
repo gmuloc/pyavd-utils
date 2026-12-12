@@ -86,7 +86,7 @@ fn emit_node_events<'input>(
         }
         Value::Float(float_value) => {
             if !float_value.is_finite() {
-                return Err(AstToEventsError::UnsupportedFloat(*float_value));
+                return Err(AstToEventsError::UnsupportedFloat((*float_value).into()));
             }
             events.push(Event::Scalar {
                 style: ScalarStyle::Plain,
@@ -98,7 +98,7 @@ fn emit_node_events<'input>(
         }
         Value::String(string_value) => {
             events.push(Event::Scalar {
-                style: ScalarStyle::DoubleQuoted,
+                style: crate::string_style::string_style(string_value),
                 value: string_value.clone(),
                 properties: props.into_boxed_option(),
                 span: node.span,

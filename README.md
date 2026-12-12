@@ -38,11 +38,46 @@ development and build tooling; pyAVD runtime installations do not need it.
 
 ---
 
+Both `pyavd-utils` and `pyavd-utils-gen` require Python 3.11 or later.
+
 ## Contribution and Development
 
 We welcome contributions to the `pyavd-utils` project. As this is a performance-focused component, any contributions should include thorough testing and benchmarking to ensure stability and verify performance improvements.
 
 Please refer to the main [AVD GitHub repository](https://github.com/aristanetworks/avd) for general contribution guidelines.
+
+### AVD Design schema root
+
+Dynamic keys belong to the AVD Design root. Its compiled model and view keep dynamic
+key declarations separate from ordinary dictionary schemas. Static keys use direct lookup;
+dynamic names are resolved from input values or schema defaults when needed.
+
+Stores accept four schemas: `avd_design`, `eos_config`, `eos_designs_facts_protocol`, and
+`cv_deploy`. Schema names and references normalize `eos_designs` and `eos_cli_config_gen`
+to `avd_design` and `eos_config` during loading. Source files may use either spelling; a source
+store contains only one name from each pair. Serialized references use canonical names.
+Rust and runtime Python APIs use `SchemaName` for schema identities. Python callers import
+it from `pyavd_utils.schema_store`, for example `SchemaName.EosConfig`. Generation APIs
+keep string arguments, which are converted alongside source-loading boundaries.
+Store documents silently skip a top-level `avd_meta_schema` entry.
+The dedicated root model uses archive format version 2.
+
+### Python model generation
+
+Python model generation selects a `class_name`. Supported
+classes are `EosDesigns`, `EosCliConfigGen`, `EosDesignsFactsProtocol`, and `CvDeploy`.
+`AVDDesign` and `EOSConfig` select the same schemas as `EosDesigns` and `EosCliConfigGen`.
+The requested class name is used in the output; schema names are selected internally.
+
+### Merge queue
+
+Once the merge queue is enabled for `main`, maintainers can enqueue a pull request after its required reviews and checks pass.
+The queue runs `required-checks` and `Autofix - run pre-commit` on a temporary commit containing the latest `main` and preceding queued changes.
+Successful pull request checks do not replace this validation, and contributors do not need to update their branch just because `main` advances.
+
+If a pull request leaves the queue because validation fails, inspect the failed run, fix the cause, and enqueue it again after its checks pass.
+Pre-commit failures block the queue run; autofix commits are only submitted outside merge-group runs.
+Avoid routinely jumping to the front of the queue, because reordering rebuilds the entries behind it.
 
 ## License
 

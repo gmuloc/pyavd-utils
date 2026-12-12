@@ -2,11 +2,14 @@
 // Use of this source code is governed by the Apache License 2.0
 // that can be found in the LICENSE file.
 
+use std::borrow::Borrow as _;
+
 use avdschema::DeprecationView;
 use avdschema::DictView;
 use avdschema::SchemaView;
 
 use super::NodeValidation;
+use super::invalid_type;
 use crate::context::Context;
 use crate::context::ValidationState;
 use crate::feedback::Deprecated;
@@ -25,6 +28,7 @@ use crate::validatable::ValidatableValue;
 /// continue, [`NodeValidation::Null`] for an accepted null, or
 /// [`NodeValidation::Invalid`] after recording an invalid-type diagnostic.
 pub(crate) fn validate_node<'a, V: ValidatableValue>(
+    schema: DictView<'_>,
     value: &'a V,
     ctx: &mut Context,
     state: &mut ValidationState,
@@ -32,18 +36,8 @@ pub(crate) fn validate_node<'a, V: ValidatableValue>(
     if let Some(mapping) = value.as_mapping() {
         validate_duplicate_keys(&mapping, ctx, state);
         NodeValidation::Valid(mapping)
-    } else if value.is_null() && !ctx.configuration.restrict_null_values {
-        NodeValidation::Null
     } else {
-        ctx.add_error_for(
-            state,
-            value,
-            Violation::InvalidType {
-                expected: Type::Dict,
-                found: value.value_type(),
-            },
-        );
-        NodeValidation::Invalid
+        invalid_type(value, schema.common().required(), ctx, state, Type::Dict)
     }
 }
 
@@ -65,8 +59,8 @@ fn validate_duplicate_keys<'a, M: ValidatableMapping<'a>>(
 ) {
     for duplicate_key in input.duplicate_keys() {
         state.path.push(duplicate_key.key.to_owned());
-        for span in duplicate_key.spans {
-            ctx.add_error_with_span(state, span, Violation::DuplicateKey());
+        for (source, span) in duplicate_key.locations {
+            ctx.add_error_with_span(state, span, source, Violation::DuplicateKey());
         }
         state.path.pop();
     }
@@ -102,26 +96,33 @@ fn validate_required_keys<'a, M: ValidatableMapping<'a>>(
 pub(crate) fn check_deprecation<'a, M: ValidatableMapping<'a>>(
     key_schema: SchemaView<'_>,
     key_span: Option<crate::feedback::SourceSpan>,
+    key_source: Option<&str>,
     parent_dict_input: &M,
     ctx: &mut Context,
     state: &ValidationState,
 ) -> bool {
-    if let Some(deprecation) = key_schema.deprecation()
-        && deprecation.warning()
-    {
+    if let Some(deprecation) = key_schema.deprecation() {
         if deprecation.removed() {
+            // Preserve the existing warning gate for removed keys.
+            if !deprecation.warning() {
+                return false;
+            }
             ctx.add_error_with_span(
                 state,
                 key_span,
+                key_source,
                 Violation::Removed(removed_from_view(&state.path, deprecation)),
             );
             true
         } else {
-            ctx.add_warning_with_span(
-                state,
-                key_span.clone(),
-                deprecated_from_view(&state.path, deprecation),
-            );
+            if deprecation.warning() {
+                ctx.add_warning_with_span(
+                    state,
+                    key_span.clone(),
+                    key_source,
+                    deprecated_from_view(&state.path, deprecation),
+                );
+            }
             if !deprecation.allow_with_new_key()
                 && let Some(schema_new_key) = deprecation.new_key()
             {
@@ -138,12 +139,13 @@ pub(crate) fn check_deprecation<'a, M: ValidatableMapping<'a>>(
                         let exists = if rest_of_path.is_empty() {
                             true
                         } else {
-                            !root_value.walk_path(&rest_of_path.join(".")).is_empty()
+                            root_value.borrow().path_exists(&rest_of_path.join("."))
                         };
                         if exists {
                             ctx.add_error_with_span(
                                 state,
                                 key_span.clone(),
+                                key_source,
                                 Violation::DeprecatedConflict {
                                     other_path: new_key.into(),
                                     url: deprecation.url().map(ToOwned::to_owned).into(),
@@ -187,10 +189,13 @@ fn removed_from_view(path: &crate::feedback::Path, deprecation: DeprecationView<
 mod tests {
     use std::sync::Arc;
 
+    use avdschema::DynamicKeySource;
     use avdschema::any::SourceSchema;
     use avdschema::base::Base;
+    use avdschema::base::Deprecation;
     use avdschema::dict::DynamicKeyOverrides;
     use avdschema::dict::SourceDict;
+    use avdschema::dict::SourceRootDict;
     use avdschema::int::SourceInt;
     use avdschema::list::SourceList;
     use avdschema::str::SourceStr;
@@ -223,10 +228,11 @@ mod tests {
         let input = serde_json::json!(true);
         let mut ctx = Context::new(None);
         let _ = schema.validate(&input, &mut ctx);
-        assert!(ctx.result.infos.is_empty());
+        assert_eq!(ctx.result.infos.as_slice(), []);
         assert_eq!(
             ctx.result.errors,
             vec![Feedback {
+                source: None,
                 path: vec![].into(),
                 span: None,
                 issue: Violation::InvalidType {
@@ -242,8 +248,8 @@ mod tests {
     fn validate_key_type_ok() {
         let schema = SourceDict {
             keys: Some(OrderMap::from_iter([
-                ("foo".into(), SourceStr::default().into()),
-                ("bar".into(), SourceInt::default().into()),
+                ("foo".parse().unwrap(), SourceStr::default().into()),
+                ("bar".parse().unwrap(), SourceInt::default().into()),
             ])),
             ..Default::default()
         };
@@ -257,19 +263,20 @@ mod tests {
     fn validate_key_type_err() {
         let schema = SourceDict {
             keys: Some(OrderMap::from_iter([
-                ("foo".into(), SourceStr::default().into()),
-                ("bar".into(), SourceInt::default().into()),
+                ("foo".parse().unwrap(), SourceStr::default().into()),
+                ("bar".parse().unwrap(), SourceInt::default().into()),
             ])),
             ..Default::default()
         };
         let input = serde_json::json!({ "foo": [], "bar": "boo" });
         let mut ctx = Context::new(None);
         let _ = schema.validate(&input, &mut ctx);
-        assert!(ctx.result.infos.is_empty());
+        assert_eq!(ctx.result.infos.as_slice(), []);
         assert_eq!(
             ctx.result.errors,
             vec![
                 Feedback {
+                    source: None,
                     path: vec!["foo".into()].into(),
                     span: None,
                     issue: Violation::InvalidType {
@@ -279,6 +286,7 @@ mod tests {
                     .into()
                 },
                 Feedback {
+                    source: None,
                     path: vec!["bar".into()].into(),
                     span: None,
                     issue: Violation::InvalidType {
@@ -295,8 +303,8 @@ mod tests {
     fn validate_key_type_coerced_ok() {
         let schema = SourceDict {
             keys: Some(OrderMap::from_iter([
-                ("foo".into(), SourceStr::default().into()),
-                ("bar".into(), SourceInt::default().into()),
+                ("foo".parse().unwrap(), SourceStr::default().into()),
+                ("bar".parse().unwrap(), SourceInt::default().into()),
             ])),
             ..Default::default()
         };
@@ -308,11 +316,12 @@ mod tests {
         };
         let mut ctx = Context::new(Some(&configuration));
         let coerced = schema.validate(&input, &mut ctx);
-        assert!(ctx.result.errors.is_empty());
+        assert_eq!(ctx.result.errors.as_slice(), []);
         assert_eq!(
             ctx.result.infos,
             vec![
                 Feedback {
+                    source: None,
                     path: vec!["foo".into()].into(),
                     span: None,
                     issue: CoercionNote {
@@ -322,6 +331,7 @@ mod tests {
                     .into()
                 },
                 Feedback {
+                    source: None,
                     path: vec!["bar".into()].into(),
                     span: None,
                     issue: CoercionNote {
@@ -342,7 +352,7 @@ mod tests {
     fn any_schema_validation_returns_referenced_coercion_result() {
         let schema = SourceSchema::Dict(SourceDict {
             base: Base {
-                schema_ref: Some("eos_config#".into()),
+                schema_ref: Some("eos_config#".parse().unwrap()),
                 ..Default::default()
             },
             ..Default::default()
@@ -356,10 +366,11 @@ mod tests {
         let mut ctx = Context::new(Some(&configuration));
         let coerced = schema.validate(&input, &mut ctx);
 
-        assert!(ctx.result.errors.is_empty());
+        assert_eq!(ctx.result.errors.as_slice(), []);
         assert_eq!(
             ctx.result.infos,
             vec![Feedback {
+                source: None,
                 path: vec!["key1".into()].into(),
                 span: None,
                 issue: CoercionNote {
@@ -374,14 +385,14 @@ mod tests {
 
     #[test]
     fn validate_dynamic_keys_ok() {
-        let schema = SourceDict {
+        let schema = SourceRootDict {
             keys: Some(OrderMap::from_iter([(
-                "my_dynamic_keys".into(),
+                "node_type_keys".parse().unwrap(),
                 SourceList {
                     items: Some(Box::new(
                         SourceDict {
                             keys: Some(OrderMap::from_iter([(
-                                "key".into(),
+                                "key".parse().unwrap(),
                                 SourceStr::default().into(),
                             )])),
                             ..Default::default()
@@ -393,7 +404,7 @@ mod tests {
                 .into(),
             )])),
             dynamic_keys: Some(OrderMap::from_iter([(
-                "my_dynamic_keys.key".into(),
+                DynamicKeySource::NodeTypes,
                 SourceInt {
                     max: Some(10),
                     ..Default::default()
@@ -404,7 +415,7 @@ mod tests {
             ..Default::default()
         };
         let input = serde_json::json!(
-            { "my_dynamic_keys": [{"key": "dynkey1"}, {"key": "dynkey2"}], "dynkey1": 5, "dynkey2": 9 });
+            { "node_type_keys": [{"key": "dynkey1"}, {"key": "dynkey2"}], "dynkey1": 5, "dynkey2": 9 });
         let mut ctx = Context::new(None);
         let _ = schema.validate(&input, &mut ctx);
         assert_eq!(ctx.result.errors, vec![]);
@@ -413,14 +424,14 @@ mod tests {
 
     #[test]
     fn validate_dynamic_keys_err() {
-        let schema = SourceDict {
+        let schema = SourceRootDict {
             keys: Some(OrderMap::from_iter([(
-                "my_dynamic_keys".into(),
+                "node_type_keys".parse().unwrap(),
                 SourceList {
                     items: Some(Box::new(
                         SourceDict {
                             keys: Some(OrderMap::from_iter([(
-                                "key".into(),
+                                "key".parse().unwrap(),
                                 SourceStr::default().into(),
                             )])),
                             ..Default::default()
@@ -432,7 +443,7 @@ mod tests {
                 .into(),
             )])),
             dynamic_keys: Some(OrderMap::from_iter([(
-                "my_dynamic_keys.key".into(),
+                DynamicKeySource::NodeTypes,
                 SourceInt {
                     max: Some(10),
                     ..Default::default()
@@ -443,7 +454,7 @@ mod tests {
             ..Default::default()
         };
         let input = serde_json::json!(
-            { "my_dynamic_keys": [{"key": "dynkey1"}, {"key": "dynkey2"}], "dynkey1": 11, "dynkey2": "wrong" });
+            { "node_type_keys": [{"key": "dynkey1"}, {"key": "dynkey2"}], "dynkey1": 11, "dynkey2": "wrong" });
         let mut ctx = Context::new(None);
         let _ = schema.validate(&input, &mut ctx);
         assert_eq!(ctx.result.infos, vec![]);
@@ -451,6 +462,7 @@ mod tests {
             ctx.result.errors,
             vec![
                 Feedback {
+                    source: None,
                     path: vec!["dynkey1".into()].into(),
                     span: None,
                     issue: Violation::ValueAboveMaximum {
@@ -460,6 +472,7 @@ mod tests {
                     .into()
                 },
                 Feedback {
+                    source: None,
                     path: vec!["dynkey2".into()].into(),
                     span: None,
                     issue: Violation::InvalidType {
@@ -474,9 +487,9 @@ mod tests {
 
     #[test]
     fn validate_dynamic_keys_from_overrides_ok() {
-        let schema = SourceDict {
+        let schema = SourceRootDict {
             dynamic_keys: Some(OrderMap::from_iter([(
-                "my_dynamic_keys.key".into(),
+                DynamicKeySource::NodeTypes,
                 SourceInt {
                     max: Some(10),
                     ..Default::default()
@@ -491,25 +504,25 @@ mod tests {
         let configuration = Configuration {
             dynamic_key_overrides: Some(Arc::new(DynamicKeyOverrides::from_iter([(
                 "dynkey1".into(),
-                "my_dynamic_keys.key".into(),
+                DynamicKeySource::NodeTypes,
             )]))),
             ..Default::default()
         };
         let mut ctx = Context::new(Some(&configuration));
         let _ = schema.validate(&input, &mut ctx);
-        assert!(ctx.result.errors.is_empty());
-        assert!(ctx.result.infos.is_empty());
+        assert_eq!(ctx.result.errors.as_slice(), []);
+        assert_eq!(ctx.result.infos.as_slice(), []);
     }
 
     #[test]
     fn validate_static_key_beats_dynamic_key_override_collision() {
-        let schema = SourceDict {
+        let schema = SourceRootDict {
             keys: Some(OrderMap::from_iter([(
-                "dynkey1".into(),
+                "dynkey1".parse().unwrap(),
                 SourceStr::default().into(),
             )])),
             dynamic_keys: Some(OrderMap::from_iter([(
-                "my_dynamic_keys.key".into(),
+                DynamicKeySource::NodeTypes,
                 SourceInt {
                     max: Some(10),
                     ..Default::default()
@@ -523,25 +536,37 @@ mod tests {
         let configuration = Configuration {
             dynamic_key_overrides: Some(Arc::new(DynamicKeyOverrides::from_iter([(
                 "dynkey1".into(),
-                "my_dynamic_keys.key".into(),
+                DynamicKeySource::NodeTypes,
             )]))),
             ..Default::default()
         };
         let mut ctx = Context::new(Some(&configuration));
         let _ = schema.validate(&input, &mut ctx);
-        assert!(ctx.result.errors.is_empty());
-        assert!(ctx.result.infos.is_empty());
+        assert_eq!(ctx.result.errors.as_slice(), []);
+        assert_eq!(ctx.result.infos.as_slice(), []);
     }
 
     #[test]
     fn validate_dynamic_keys_from_defaults_ok() {
-        let schema = SourceDict {
+        let schema = SourceRootDict {
             keys: Some(OrderMap::from_iter([(
-                "my_dynamic_keys".into(),
+                "node_type_keys".parse().unwrap(),
                 SourceList {
-                    items: Some(Box::new(SourceStr::default().into())),
+                    items: Some(Box::new(
+                        SourceDict {
+                            keys: Some(OrderMap::from_iter([(
+                                "key".parse().unwrap(),
+                                SourceStr::default().into(),
+                            )])),
+                            ..Default::default()
+                        }
+                        .into(),
+                    )),
                     base: Base {
-                        default: Some(vec!["dynkey1".into(), "dynkey2".into()]),
+                        default: Some(vec![
+                            serde_json::json!({"key": "dynkey1"}),
+                            serde_json::json!({"key": "dynkey2"}),
+                        ]),
                         ..Default::default()
                     },
                     ..Default::default()
@@ -549,7 +574,7 @@ mod tests {
                 .into(),
             )])),
             dynamic_keys: Some(OrderMap::from_iter([(
-                "my_dynamic_keys".into(),
+                DynamicKeySource::NodeTypes,
                 SourceInt {
                     max: Some(10),
                     ..Default::default()
@@ -562,19 +587,31 @@ mod tests {
         let input = serde_json::json!({ "dynkey1": 5, "dynkey2": 9 });
         let mut ctx = Context::new(None);
         let _ = schema.validate(&input, &mut ctx);
-        assert!(ctx.result.errors.is_empty());
-        assert!(ctx.result.infos.is_empty());
+        assert_eq!(ctx.result.errors.as_slice(), []);
+        assert_eq!(ctx.result.infos.as_slice(), []);
     }
 
     #[test]
     fn validate_dynamic_keys_from_defaults_err() {
-        let schema = SourceDict {
+        let schema = SourceRootDict {
             keys: Some(OrderMap::from_iter([(
-                "my_dynamic_keys".into(),
+                "node_type_keys".parse().unwrap(),
                 SourceList {
-                    items: Some(Box::new(SourceStr::default().into())),
+                    items: Some(Box::new(
+                        SourceDict {
+                            keys: Some(OrderMap::from_iter([(
+                                "key".parse().unwrap(),
+                                SourceStr::default().into(),
+                            )])),
+                            ..Default::default()
+                        }
+                        .into(),
+                    )),
                     base: Base {
-                        default: Some(vec!["dynkey1".into(), "dynkey2".into()]),
+                        default: Some(vec![
+                            serde_json::json!({"key": "dynkey1"}),
+                            serde_json::json!({"key": "dynkey2"}),
+                        ]),
                         ..Default::default()
                     },
                     ..Default::default()
@@ -582,10 +619,10 @@ mod tests {
                 .into(),
             )])),
             dynamic_keys: Some(OrderMap::from_iter([(
-                "my_dynamic_keys".into(),
+                DynamicKeySource::NodeTypes,
                 SourceDict {
                     keys: Some(OrderMap::from_iter([(
-                        "sub_key".into(),
+                        "sub_key".parse().unwrap(),
                         SourceInt {
                             max: Some(10),
                             ..Default::default()
@@ -603,11 +640,12 @@ mod tests {
             serde_json::json!({ "dynkey1": {"sub_key": 11, "bad_key": true}, "dynkey2": "wrong" });
         let mut ctx = Context::new(None);
         let _ = schema.validate(&input, &mut ctx);
-        assert!(ctx.result.infos.is_empty());
+        assert_eq!(ctx.result.infos.as_slice(), []);
         assert_eq!(
             ctx.result.errors,
             vec![
                 Feedback {
+                    source: None,
                     path: vec!["dynkey1".into(), "sub_key".into()].into(),
                     span: None,
                     issue: Violation::ValueAboveMaximum {
@@ -617,11 +655,13 @@ mod tests {
                     .into()
                 },
                 Feedback {
+                    source: None,
                     path: vec!["dynkey1".into(), "bad_key".into()].into(),
                     span: None,
                     issue: Violation::UnexpectedKey {}.into()
                 },
                 Feedback {
+                    source: None,
                     path: vec!["dynkey2".into()].into(),
                     span: None,
                     issue: Violation::InvalidType {
@@ -638,7 +678,7 @@ mod tests {
     fn validate_key_allowed_ok() {
         let schema = SourceDict {
             keys: Some(OrderMap::from_iter([(
-                "foo".into(),
+                "foo".parse().unwrap(),
                 SourceStr::default().into(),
             )])),
             allow_other_keys: Some(true),
@@ -654,7 +694,7 @@ mod tests {
     fn validate_key_allowed_err() {
         let schema = SourceDict {
             keys: Some(OrderMap::from_iter([(
-                "foo".into(),
+                "foo".parse().unwrap(),
                 SourceStr::default().into(),
             )])),
             ..Default::default()
@@ -662,10 +702,11 @@ mod tests {
         let input = serde_json::json!({ "foo": "ok", "foo1": "wrong" });
         let mut ctx = Context::new(None);
         let _ = schema.validate(&input, &mut ctx);
-        assert!(ctx.result.infos.is_empty());
+        assert_eq!(ctx.result.infos.as_slice(), []);
         assert_eq!(
             ctx.result.errors,
             vec![Feedback {
+                source: None,
                 path: vec!["foo1".into()].into(),
                 span: None,
                 issue: Violation::UnexpectedKey().into()
@@ -677,13 +718,13 @@ mod tests {
     fn validate_yaml_unexpected_key_uses_key_span() {
         let schema = SourceDict {
             keys: Some(OrderMap::from_iter([(
-                "foo".into(),
+                "foo".parse().unwrap(),
                 SourceStr::default().into(),
             )])),
             ..Default::default()
         };
         let (docs, errors) = parse("bar: 1\n");
-        assert!(errors.is_empty());
+        assert_eq!(errors.as_slice(), []);
         let input = docs.first().expect("expected a parsed document");
 
         let mut ctx = Context::new(None);
@@ -692,6 +733,7 @@ mod tests {
         assert_eq!(
             ctx.result.errors,
             vec![Feedback {
+                source: None,
                 path: vec!["bar".into()].into(),
                 span: Some(SourceSpan { start: 0, end: 3 }),
                 issue: Violation::UnexpectedKey().into()
@@ -703,13 +745,13 @@ mod tests {
     fn validate_yaml_duplicate_key_err() {
         let schema = SourceDict {
             keys: Some(OrderMap::from_iter([(
-                "foo".into(),
+                "foo".parse().unwrap(),
                 SourceStr::default().into(),
             )])),
             ..Default::default()
         };
         let (docs, errors) = parse("foo: one\nfoo: two\n");
-        assert!(errors.is_empty());
+        assert_eq!(errors.as_slice(), []);
         let input = docs.first().expect("expected a parsed document");
 
         let mut ctx = Context::new(None);
@@ -719,11 +761,13 @@ mod tests {
             ctx.result.errors,
             vec![
                 Feedback {
+                    source: None,
                     path: vec!["foo".into()].into(),
                     span: Some(SourceSpan { start: 0, end: 3 }),
                     issue: Violation::DuplicateKey().into()
                 },
                 Feedback {
+                    source: None,
                     path: vec!["foo".into()].into(),
                     span: Some(SourceSpan { start: 9, end: 12 }),
                     issue: Violation::DuplicateKey().into()
@@ -736,10 +780,10 @@ mod tests {
     fn validate_yaml_duplicate_key_err_on_schema_validated_nested_dict() {
         let schema = SourceDict {
             keys: Some(OrderMap::from_iter([(
-                "outer".into(),
+                "outer".parse().unwrap(),
                 SourceDict {
                     keys: Some(OrderMap::from_iter([(
-                        "inner".into(),
+                        "inner".parse().unwrap(),
                         SourceStr::default().into(),
                     )])),
                     ..Default::default()
@@ -749,7 +793,7 @@ mod tests {
             ..Default::default()
         };
         let (docs, errors) = parse("outer:\n  inner: one\n  inner: two\n");
-        assert!(errors.is_empty());
+        assert_eq!(errors.as_slice(), []);
         let input = docs.first().expect("expected a parsed document");
 
         let mut ctx = Context::new(None);
@@ -759,11 +803,13 @@ mod tests {
             ctx.result.errors,
             vec![
                 Feedback {
+                    source: None,
                     path: vec!["outer".into(), "inner".into()].into(),
                     span: Some(SourceSpan { start: 9, end: 14 }),
                     issue: Violation::DuplicateKey().into()
                 },
                 Feedback {
+                    source: None,
                     path: vec!["outer".into(), "inner".into()].into(),
                     span: Some(SourceSpan { start: 22, end: 27 }),
                     issue: Violation::DuplicateKey().into()
@@ -776,13 +822,13 @@ mod tests {
     fn validate_yaml_duplicate_key_restores_path_before_later_errors() {
         let schema = SourceDict {
             keys: Some(OrderMap::from_iter([
-                ("foo".into(), SourceStr::default().into()),
-                ("baz".into(), SourceStr::default().into()),
+                ("foo".parse().unwrap(), SourceStr::default().into()),
+                ("baz".parse().unwrap(), SourceStr::default().into()),
             ])),
             ..Default::default()
         };
         let (docs, errors) = parse("foo: one\nfoo: two\nbaz: one\nbaz: two\nbar: one\n");
-        assert!(errors.is_empty());
+        assert_eq!(errors.as_slice(), []);
         let input = docs.first().expect("expected a parsed document");
 
         let mut ctx = Context::new(None);
@@ -792,26 +838,31 @@ mod tests {
             ctx.result.errors,
             vec![
                 Feedback {
+                    source: None,
                     path: vec!["foo".into()].into(),
                     span: Some(SourceSpan { start: 0, end: 3 }),
                     issue: Violation::DuplicateKey().into()
                 },
                 Feedback {
+                    source: None,
                     path: vec!["foo".into()].into(),
                     span: Some(SourceSpan { start: 9, end: 12 }),
                     issue: Violation::DuplicateKey().into()
                 },
                 Feedback {
+                    source: None,
                     path: vec!["baz".into()].into(),
                     span: Some(SourceSpan { start: 18, end: 21 }),
                     issue: Violation::DuplicateKey().into()
                 },
                 Feedback {
+                    source: None,
                     path: vec!["baz".into()].into(),
                     span: Some(SourceSpan { start: 27, end: 30 }),
                     issue: Violation::DuplicateKey().into()
                 },
                 Feedback {
+                    source: None,
                     path: vec!["bar".into()].into(),
                     span: Some(SourceSpan { start: 36, end: 39 }),
                     issue: Violation::UnexpectedKey().into()
@@ -824,13 +875,13 @@ mod tests {
     fn validate_yaml_non_string_key_does_not_match_schema_key() {
         let schema = SourceDict {
             keys: Some(OrderMap::from_iter([(
-                "123".into(),
+                "123".parse().unwrap(),
                 SourceStr::default().into(),
             )])),
             ..Default::default()
         };
         let (docs, errors) = parse("123: value\n");
-        assert!(errors.is_empty());
+        assert_eq!(errors.as_slice(), []);
         let input = docs.first().expect("expected a parsed document");
 
         let mut ctx = Context::new(None);
@@ -839,6 +890,7 @@ mod tests {
         assert_eq!(
             ctx.result.errors,
             vec![Feedback {
+                source: None,
                 path: vec!["123".into()].into(),
                 span: Some(SourceSpan { start: 0, end: 3 }),
                 issue: Violation::UnexpectedKey().into()
@@ -850,14 +902,14 @@ mod tests {
     fn validate_yaml_non_string_key_allowed_and_preserved_in_coerced_output() {
         let schema = SourceDict {
             keys: Some(OrderMap::from_iter([(
-                "foo".into(),
+                "foo".parse().unwrap(),
                 SourceStr::default().into(),
             )])),
             allow_other_keys: Some(true),
             ..Default::default()
         };
         let (docs, errors) = parse("123: value\n");
-        assert!(errors.is_empty());
+        assert_eq!(errors.as_slice(), []);
         let input = docs.first().expect("expected a parsed document");
 
         let configuration = Configuration {
@@ -869,7 +921,7 @@ mod tests {
             .validate(input, &mut ctx)
             .expect("expected coerced data");
 
-        assert!(ctx.result.errors.is_empty());
+        assert_eq!(ctx.result.errors.as_slice(), []);
         let yaml_parser::Value::Mapping(pairs) = coerced.value else {
             panic!("expected coerced mapping");
         };
@@ -887,7 +939,7 @@ mod tests {
     fn validate_underscore_key_preserved() {
         let schema = SourceDict {
             keys: Some(OrderMap::from_iter([(
-                "foo".into(),
+                "foo".parse().unwrap(),
                 SourceStr::default().into(),
             )])),
             ..Default::default()
@@ -901,8 +953,8 @@ mod tests {
         let mut ctx = Context::new(Some(&configuration));
         let coerced = schema.validate(&input, &mut ctx);
         // No errors - _internal is ignored, foo is valid
-        assert!(ctx.result.errors.is_empty());
-        assert!(ctx.result.infos.is_empty());
+        assert_eq!(ctx.result.errors.as_slice(), []);
+        assert_eq!(ctx.result.infos.as_slice(), []);
         // Coerced output should include _internal key unchanged
         assert_eq!(
             coerced,
@@ -932,10 +984,11 @@ mod tests {
         let input = serde_json::json!({"foo": 123});
         let mut ctx = Context::new(None);
         let _ = schema.validate(&input, &mut ctx);
-        assert!(ctx.result.infos.is_empty());
+        assert_eq!(ctx.result.infos.as_slice(), []);
         assert_eq!(
             ctx.result.warnings,
             vec![Feedback {
+                source: None,
                 path: vec!["foo".into()].into(),
                 span: None,
                 issue: WarningIssue::Deprecated(Deprecated {
@@ -951,6 +1004,7 @@ mod tests {
         assert_eq!(
             ctx.result.errors,
             vec![Feedback {
+                source: None,
                 path: vec!["foo".into()].into(),
                 span: None,
                 issue: Violation::LengthBelowMinimum {
@@ -977,7 +1031,7 @@ mod tests {
         }))
         .unwrap();
         let (docs, errors) = parse("foo: bar\n");
-        assert!(errors.is_empty());
+        assert_eq!(errors.as_slice(), []);
         let input = docs.first().expect("expected a parsed document");
 
         let mut ctx = Context::new(None);
@@ -986,6 +1040,7 @@ mod tests {
         assert_eq!(
             ctx.result.warnings,
             vec![Feedback {
+                source: None,
                 path: vec!["foo".into()].into(),
                 span: Some(SourceSpan { start: 0, end: 3 }),
                 issue: WarningIssue::Deprecated(Deprecated {
@@ -1022,11 +1077,12 @@ mod tests {
         };
         let mut ctx = Context::new(Some(&configuration));
         let coerced = schema.validate(&input, &mut ctx);
-        assert!(ctx.result.infos.is_empty());
+        assert_eq!(ctx.result.infos.as_slice(), []);
         assert_eq!(coerced, Some(input));
         assert_eq!(
             ctx.result.errors,
             vec![Feedback {
+                source: None,
                 path: vec!["foo".into()].into(),
                 span: None,
                 issue: Violation::Removed(Removed {
@@ -1060,9 +1116,158 @@ mod tests {
         let input = serde_json::json!({"foo": "blah"});
         let mut ctx = Context::new(None);
         let _ = schema.validate(&input, &mut ctx);
-        assert!(ctx.result.infos.is_empty());
-        assert!(ctx.result.warnings.is_empty());
-        assert!(ctx.result.errors.is_empty());
+        assert_eq!(ctx.result.infos.as_slice(), []);
+        assert_eq!(ctx.result.warnings.as_slice(), []);
+        assert_eq!(ctx.result.errors.as_slice(), []);
+    }
+
+    fn deprecated_no_warning_schema(new_key: &str, allow_with_new_key: Option<bool>) -> SourceDict {
+        SourceDict {
+            keys: Some(OrderMap::from_iter([
+                (
+                    "old_key".parse().unwrap(),
+                    SourceStr {
+                        base: Base {
+                            deprecation: Some(Deprecation {
+                                warning: false,
+                                new_key: Some(new_key.into()),
+                                allow_with_new_key,
+                                url: Some("https://example.com/migration".into()),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                        min_length: Some(5),
+                        ..Default::default()
+                    }
+                    .into(),
+                ),
+                ("new_key".parse().unwrap(), SourceStr::default().into()),
+                (
+                    "methods".parse().unwrap(),
+                    SourceList {
+                        items: Some(Box::new(
+                            SourceDict {
+                                keys: Some(OrderMap::from_iter([(
+                                    "group".parse().unwrap(),
+                                    SourceStr::default().into(),
+                                )])),
+                                ..Default::default()
+                            }
+                            .into(),
+                        )),
+                        ..Default::default()
+                    }
+                    .into(),
+                ),
+            ])),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn validate_key_deprecated_no_warning_conflicts() {
+        for allow_with_new_key in [None, Some(false), Some(true)] {
+            for (new_key, input, conflicts) in [
+                (
+                    "new_key",
+                    serde_json::json!({"old_key": "old_value", "new_key": "new_value"}),
+                    vec!["new_key"],
+                ),
+                (
+                    "new_key",
+                    serde_json::json!({"old_key": "old_value"}),
+                    vec![],
+                ),
+                (
+                    "new_key",
+                    serde_json::json!({"new_key": "new_value"}),
+                    vec![],
+                ),
+                (
+                    "methods.group",
+                    serde_json::json!({"old_key": "old_value", "methods": [{"group": "new_value"}]}),
+                    vec!["methods.group"],
+                ),
+                (
+                    "methods.group",
+                    serde_json::json!({"old_key": "old_value", "methods": [{}]}),
+                    vec![],
+                ),
+                (
+                    "new_key or methods.group",
+                    serde_json::json!({
+                        "old_key": "old_value",
+                        "new_key": "new_value",
+                        "methods": [{"group": "new_value"}]
+                    }),
+                    vec!["new_key", "methods.group"],
+                ),
+            ] {
+                let schema = deprecated_no_warning_schema(new_key, allow_with_new_key);
+                let mut ctx = Context::new(None);
+                let _ = schema.validate(&input, &mut ctx);
+
+                let expected_errors: Vec<_> = conflicts
+                    .into_iter()
+                    .filter(|_| allow_with_new_key != Some(true))
+                    .map(|other_path| Feedback {
+                        source: None,
+                        path: vec!["old_key".into()].into(),
+                        span: None,
+                        issue: Violation::DeprecatedConflict {
+                            other_path: other_path.into(),
+                            url: Some("https://example.com/migration".into()).into(),
+                        }
+                        .into(),
+                    })
+                    .collect();
+                assert_eq!(ctx.result.infos.as_slice(), []);
+                assert_eq!(ctx.result.warnings.as_slice(), []);
+                assert_eq!(
+                    ctx.result.errors, expected_errors,
+                    "allow_with_new_key={allow_with_new_key:?}, new_key={new_key}, input={input}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validate_yaml_deprecated_no_warning_conflict_continues_validation() {
+        let schema = deprecated_no_warning_schema("new_key", Some(false));
+        let (docs, errors) = parse("old_key: abc\nnew_key: new_value\n");
+        assert_eq!(errors.as_slice(), []);
+        assert_eq!(docs.len(), 1);
+        let mut ctx = Context::new(None);
+        let _ = schema.validate(&docs[0], &mut ctx);
+
+        assert_eq!(ctx.result.infos.as_slice(), []);
+        assert_eq!(ctx.result.warnings.as_slice(), []);
+        assert_eq!(
+            ctx.result.errors,
+            vec![
+                Feedback {
+                    source: None,
+                    path: vec!["old_key".into()].into(),
+                    span: Some(SourceSpan { start: 0, end: 7 }),
+                    issue: Violation::DeprecatedConflict {
+                        other_path: "new_key".into(),
+                        url: Some("https://example.com/migration".into()).into(),
+                    }
+                    .into(),
+                },
+                Feedback {
+                    source: None,
+                    path: vec!["old_key".into()].into(),
+                    span: Some(SourceSpan { start: 9, end: 12 }),
+                    issue: Violation::LengthBelowMinimum {
+                        minimum: 5,
+                        found: 3,
+                    }
+                    .into(),
+                },
+            ]
+        );
     }
 
     // Tests that when allow_with_new_key is true, using both the deprecated key
@@ -1089,11 +1294,12 @@ mod tests {
         let input = serde_json::json!({"old_key": "old_value", "new_key": "new_value"});
         let mut ctx = Context::new(None);
         schema.validate(&input, &mut ctx);
-        assert!(ctx.result.infos.is_empty());
+        assert_eq!(ctx.result.infos.as_slice(), []);
         // Should have a deprecation warning
         assert_eq!(
             ctx.result.warnings,
             vec![Feedback {
+                source: None,
                 path: vec!["old_key".into()].into(),
                 span: None,
                 issue: WarningIssue::Deprecated(Deprecated {
@@ -1105,7 +1311,7 @@ mod tests {
             }]
         );
         // Should NOT have a DeprecatedConflict error
-        assert!(ctx.result.errors.is_empty());
+        assert_eq!(ctx.result.errors.as_slice(), []);
     }
 
     // Tests that when allow_with_new_key is not set (None/undefined), using both the
@@ -1132,11 +1338,12 @@ mod tests {
         let input = serde_json::json!({"old_key": "old_value", "new_key": "new_value"});
         let mut ctx = Context::new(None);
         schema.validate(&input, &mut ctx);
-        assert!(ctx.result.infos.is_empty());
+        assert_eq!(ctx.result.infos.as_slice(), []);
         // Should have a deprecation warning
         assert_eq!(
             ctx.result.warnings,
             vec![Feedback {
+                source: None,
                 path: vec!["old_key".into()].into(),
                 span: None,
                 issue: WarningIssue::Deprecated(Deprecated {
@@ -1151,6 +1358,7 @@ mod tests {
         assert_eq!(
             ctx.result.errors,
             vec![Feedback {
+                source: None,
                 path: vec!["old_key".into()].into(),
                 span: None,
                 issue: Violation::DeprecatedConflict {
@@ -1186,11 +1394,12 @@ mod tests {
         let input = serde_json::json!({"old_key": "old_value", "new_key": "new_value"});
         let mut ctx = Context::new(None);
         schema.validate(&input, &mut ctx);
-        assert!(ctx.result.infos.is_empty());
+        assert_eq!(ctx.result.infos.as_slice(), []);
         // Should have a deprecation warning
         assert_eq!(
             ctx.result.warnings,
             vec![Feedback {
+                source: None,
                 path: vec!["old_key".into()].into(),
                 span: None,
                 issue: WarningIssue::Deprecated(Deprecated {
@@ -1205,6 +1414,7 @@ mod tests {
         assert_eq!(
             ctx.result.errors,
             vec![Feedback {
+                source: None,
                 path: vec!["old_key".into()].into(),
                 span: None,
                 issue: Violation::DeprecatedConflict {
@@ -1252,6 +1462,7 @@ mod tests {
         assert_eq!(
             ctx.result.warnings,
             vec![Feedback {
+                source: None,
                 path: vec!["old_key".into()].into(),
                 span: None,
                 issue: WarningIssue::Deprecated(Deprecated {
@@ -1265,6 +1476,7 @@ mod tests {
         assert_eq!(
             ctx.result.errors,
             vec![Feedback {
+                source: None,
                 path: vec!["old_key".into()].into(),
                 span: None,
                 issue: Violation::DeprecatedConflict {
@@ -1280,7 +1492,7 @@ mod tests {
     fn validate_key_required_ok() {
         let schema = SourceDict {
             keys: Some(OrderMap::from_iter([(
-                "foo".into(),
+                "foo".parse().unwrap(),
                 SourceStr {
                     base: Base {
                         required: Some(true),
@@ -1301,10 +1513,11 @@ mod tests {
         };
         let mut ctx = Context::new(Some(&configuration));
         let coerced = schema.validate(&input, &mut ctx);
-        assert!(ctx.result.errors.is_empty());
+        assert_eq!(ctx.result.errors.as_slice(), []);
         assert_eq!(
             ctx.result.infos,
             vec![Feedback {
+                source: None,
                 path: vec!["foo".into()].into(),
                 span: None,
                 issue: CoercionNote {
@@ -1321,7 +1534,7 @@ mod tests {
     fn validate_key_required_err() {
         let schema = SourceDict {
             keys: Some(OrderMap::from_iter([(
-                "foo".into(),
+                "foo".parse().unwrap(),
                 SourceStr {
                     base: Base {
                         required: Some(true),
@@ -1336,10 +1549,11 @@ mod tests {
         let input = serde_json::json!({});
         let mut ctx = Context::new(None);
         let _ = schema.validate(&input, &mut ctx);
-        assert!(ctx.result.infos.is_empty());
+        assert_eq!(ctx.result.infos.as_slice(), []);
         assert_eq!(
             ctx.result.errors,
             vec![Feedback {
+                source: None,
                 path: vec![].into(),
                 span: None,
                 issue: Violation::MissingRequiredKey { key: "foo".into() }.into()
@@ -1351,7 +1565,7 @@ mod tests {
     fn validate_key_required_relaxed_root_dict_ok() {
         let schema = SourceDict {
             keys: Some(OrderMap::from_iter([(
-                "foo".into(),
+                "foo".parse().unwrap(),
                 SourceStr {
                     base: Base {
                         required: Some(true),
@@ -1370,15 +1584,15 @@ mod tests {
         };
         let mut ctx = Context::new(Some(&configuration));
         let _ = schema.validate(&input, &mut ctx);
-        assert!(ctx.result.errors.is_empty());
-        assert!(ctx.result.infos.is_empty());
+        assert_eq!(ctx.result.errors.as_slice(), []);
+        assert_eq!(ctx.result.infos.as_slice(), []);
     }
 
     #[test]
     fn validate_key_required_relaxed_root_dict_err() {
         let schema = SourceDict {
             keys: Some(OrderMap::from_iter([(
-                "foo".into(),
+                "foo".parse().unwrap(),
                 SourceStr {
                     base: Base {
                         required: Some(true),
@@ -1399,15 +1613,16 @@ mod tests {
         // Using a deeper path and see that we still get the error even though we relax for the root dict.
         let mut state = ValidationState::with_path("deeper".into());
         let _ = crate::validation::test_utils::validate_test_schema_with_state(
-            SourceSchema::Dict(schema),
+            &SourceSchema::Dict(schema),
             &input,
             &mut ctx,
             &mut state,
         );
-        assert!(ctx.result.infos.is_empty());
+        assert_eq!(ctx.result.infos.as_slice(), []);
         assert_eq!(
             ctx.result.errors,
             vec![Feedback {
+                source: None,
                 path: vec!["deeper".into()].into(),
                 span: None,
                 issue: Violation::MissingRequiredKey { key: "foo".into() }.into()
@@ -1431,7 +1646,7 @@ mod tests {
             ..Default::default()
         };
         let mut ctx = Context::new(Some(&configuration));
-        let schema = store.get("avd_design").unwrap();
+        let schema = store.get(avdschema::SchemaName::AvdDesign).unwrap();
         let _ = schema.validate(&input, &mut ctx);
 
         // Should have warnings for key1 and key2
@@ -1458,11 +1673,11 @@ mod tests {
             ..Default::default()
         };
         let mut ctx = Context::new(Some(&configuration));
-        let schema = store.get("avd_design").unwrap();
+        let schema = store.get(avdschema::SchemaName::AvdDesign).unwrap();
         let _ = schema.validate(&input, &mut ctx);
 
         // Should have no warnings
-        assert!(ctx.result.warnings.is_empty());
+        assert_eq!(ctx.result.warnings.as_slice(), []);
     }
 
     #[test]
@@ -1479,11 +1694,11 @@ mod tests {
 
         // Don't set warn_eos_config_keys since we're validating eos_config
         let mut ctx = Context::new(None);
-        let schema = store.get("eos_config").unwrap();
+        let schema = store.get(avdschema::SchemaName::EosConfig).unwrap();
         let _ = schema.validate(&input, &mut ctx);
 
         // Should have no warnings
-        assert!(ctx.result.warnings.is_empty());
+        assert_eq!(ctx.result.warnings.as_slice(), []);
     }
 
     #[test]
@@ -1500,11 +1715,11 @@ mod tests {
             ..Default::default()
         };
         let mut ctx = Context::new(Some(&configuration));
-        let schema = store.get("avd_design").unwrap();
+        let schema = store.get(avdschema::SchemaName::AvdDesign).unwrap();
         let _ = schema.validate(&input, &mut ctx);
 
         // Should have no warnings since key3 exists in both schemas
-        assert!(ctx.result.warnings.is_empty());
+        assert_eq!(ctx.result.warnings.as_slice(), []);
     }
 
     #[test]
@@ -1528,13 +1743,13 @@ mod tests {
             ..Default::default()
         };
         let mut ctx = Context::new(Some(&configuration));
-        let schema = store.get("avd_design").unwrap();
+        let schema = store.get(avdschema::SchemaName::AvdDesign).unwrap();
         let _ = schema.validate(&input, &mut ctx);
 
         // Should have no warnings - these special keys are silently ignored
-        assert!(ctx.result.warnings.is_empty());
+        assert_eq!(ctx.result.warnings.as_slice(), []);
         // Should have no errors either
-        assert!(ctx.result.errors.is_empty());
+        assert_eq!(ctx.result.errors.as_slice(), []);
     }
 
     #[test]
@@ -1555,15 +1770,15 @@ mod tests {
 
         let coerced = schema.validate(&input, &mut ctx);
 
-        assert!(ctx.result.errors.is_empty());
+        assert_eq!(ctx.result.errors.as_slice(), []);
         assert_eq!(coerced, Some(input));
     }
 
     #[test]
     fn validate_dynamic_key_deprecated_ok() {
-        let schema: SourceDict = SourceDict::deserialize(serde_json::json!({
+        let schema: SourceRootDict = SourceRootDict::deserialize(serde_json::json!({
             "keys": {
-                "my_dynamic_keys": {
+            "node_type_keys": {
                     "type": "list",
                     "items": {
                         "type": "dict",
@@ -1576,7 +1791,7 @@ mod tests {
                 }
             },
             "dynamic_keys": {
-                "my_dynamic_keys.key": {
+                "node_type_keys.key": {
                     "type": "int",
                     "deprecation": {
                         "warning": true,
@@ -1589,17 +1804,18 @@ mod tests {
         .unwrap();
 
         let input = serde_json::json!({
-            "my_dynamic_keys": [{"key": "dynkey1"}],
+            "node_type_keys": [{"key": "dynkey1"}],
             "dynkey1": 5
         });
 
         let mut ctx = Context::new(None);
         let _ = schema.validate(&input, &mut ctx);
 
-        assert!(ctx.result.errors.is_empty());
+        assert_eq!(ctx.result.errors.as_slice(), []);
         assert_eq!(
             ctx.result.warnings,
             vec![Feedback {
+                source: None,
                 path: vec!["dynkey1".into()].into(),
                 span: None,
                 issue: WarningIssue::Deprecated(Deprecated {
@@ -1610,5 +1826,76 @@ mod tests {
                 })
             }]
         );
+    }
+
+    #[test]
+    fn shared_schema_nodes_do_not_enable_dynamic_keys_on_other_roots_or_children() {
+        let store = avdschema::Store::from_json(r#"{
+            "avd_design": {"type": "dict", "keys": {
+                "node_type_keys": {"type": "list", "items": {"type": "dict", "keys": {"key": {"type": "str"}}}}
+            }, "dynamic_keys": {"node_type_keys.key": {"type": "int"}}},
+            "cv_deploy": {"type": "dict", "$ref": "avd_design#"},
+            "eos_designs_facts_protocol": {"type": "dict", "keys": {"nested": {"type": "dict", "$ref": "avd_design#"}}}
+        }"#).unwrap();
+        for (root, nested, expected) in [
+            (
+                "avd_design",
+                false,
+                Violation::InvalidType {
+                    expected: Type::Int,
+                    found: Type::List,
+                },
+            ),
+            (
+                "eos_designs",
+                false,
+                Violation::InvalidType {
+                    expected: Type::Int,
+                    found: Type::List,
+                },
+            ),
+            ("cv_deploy", false, Violation::UnexpectedKey()),
+            (
+                "eos_designs_facts_protocol",
+                true,
+                Violation::UnexpectedKey(),
+            ),
+        ] {
+            let value = serde_json::json!({"node_type_keys": [{"key": "dynamic"}], "dynamic": []});
+            let value = if nested {
+                serde_json::json!({"nested": value})
+            } else {
+                value
+            };
+            let (yaml, parse_errors) = parse(&value.to_string());
+            assert_eq!(parse_errors.as_slice(), []);
+            for result in [
+                crate::validation::store::StoreValidate::validate_value(
+                    &store,
+                    &value,
+                    root.parse().unwrap(),
+                    None,
+                )
+                .unwrap()
+                .result,
+                crate::validation::store::StoreValidate::validate_value(
+                    &store,
+                    &yaml[0],
+                    root.parse().unwrap(),
+                    None,
+                )
+                .unwrap()
+                .result,
+            ] {
+                assert_eq!(result.errors.len(), 1);
+                let path: Vec<String> = if nested {
+                    vec!["nested".into(), "dynamic".into()]
+                } else {
+                    vec!["dynamic".into()]
+                };
+                assert_eq!(result.errors[0].path, path.into());
+                assert_eq!(result.errors[0].issue, expected.clone().into());
+            }
+        }
     }
 }

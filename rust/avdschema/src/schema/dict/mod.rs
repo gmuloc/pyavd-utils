@@ -3,9 +3,11 @@
 // that can be found in the LICENSE file.
 
 pub mod dynamic_keys;
+pub(crate) mod root;
 
 pub use dynamic_keys::DynamicKeyOverrides;
 use ordermap::OrderMap;
+pub use root::SourceRootDict;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -13,34 +15,69 @@ use serde_with::skip_serializing_none;
 
 use super::any::SourceSchema;
 use super::base::Base;
+#[cfg(feature = "metaschema")]
+use super::base::DataValue;
 use super::base::documentation_options::DocumentationOptionsDict;
 
-/// Source model for an AVD dictionary schema.
+/// Schema-only replacement for `OrderMap<String, Value>`, which cannot implement
+/// `JsonSchema` because both the trait and type are external.
+#[cfg(feature = "metaschema")]
+#[derive(schemars::JsonSchema)]
+#[schemars(transparent)]
+#[allow(
+    dead_code,
+    reason = "This type only supplies the JSON Schema representation for OrderMap"
+)]
+struct MetaObject(std::collections::BTreeMap<String, Value>);
+
+#[cfg(feature = "metaschema")]
+impl DataValue for MetaObject {}
+
+/// Schema-only key type for statically named schema keys.
+///
+/// Static keys use snake case. `Vxlan1` remains declared as removed in AVD 6.x schemas.
+#[cfg(feature = "metaschema")]
+#[derive(schemars::JsonSchema)]
+#[schemars(transparent)]
+#[allow(
+    dead_code,
+    reason = "This type supplies the property-name pattern for the generated metaschema"
+)]
+struct MetaStaticSchemaKey(#[schemars(regex(pattern = "^(?:[a-z][a-z0-9_]*|Vxlan1)$"))] String);
+
+/// Schema-only key type for reusable schema definitions.
+#[cfg(feature = "metaschema")]
+#[derive(schemars::JsonSchema)]
+#[schemars(transparent)]
+#[allow(
+    dead_code,
+    reason = "This type supplies the property-name pattern for the generated metaschema"
+)]
+struct MetaDefinitionKey(#[schemars(regex(pattern = "^[a-z][a-z0-9_]*$"))] String);
+
+/// AVD schema for dictionary data.
 #[skip_serializing_none]
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "metaschema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SourceDict {
-    /// Dictionary of dictionary keys in the format `{<keyname>: {<schema>}}`.
+    /// Dictionary of recursive dictionary keys in the format `{<keyname>: {<schema>}}`.
     ///
-    /// `keyname` must use snake case. `schema` is recursive and must conform
-    /// to the AVD schema format.
-    pub keys: Option<OrderMap<String, SourceSchema>>,
-    /// Dictionary of dynamic dictionary keys in the format
-    /// `{<variable.path>: {<schema>}}`.
-    ///
-    /// `variable.path` uses dot notation and points to data under the parent
-    /// dictionary containing the concrete key names. Lists in the path are
-    /// expanded across all items.
-    pub dynamic_keys: Option<OrderMap<String, SourceSchema>>,
+    /// Names must match `[A-Za-z0-9_]+` during loading. The authoring metaschema
+    /// restricts new schema keys to snake case (with documented exceptions).
+    #[cfg_attr(
+        feature = "metaschema",
+        schemars(with = "Option<std::collections::BTreeMap<MetaStaticSchemaKey, SourceSchema>>")
+    )]
+    pub keys: Option<OrderMap<crate::SchemaKey, SourceSchema>>,
+    /// Whether input keys absent from `keys` and resolved `dynamic_keys` are accepted.
+    /// Default is false.
     pub allow_other_keys: Option<bool>,
+    /// Whether required-key validation is disabled for descendants.
+    /// Default is false.
     pub relaxed_validation: Option<bool>,
-    #[serde(rename = "$id")]
-    pub schema_id: Option<String>,
-    #[serde(rename = "$schema")]
-    pub schema_schema: Option<String>,
-    #[serde(rename = "$defs")]
-    pub schema_defs: Option<OrderMap<String, SourceSchema>>,
     #[serde(flatten)]
+    #[cfg_attr(feature = "metaschema", schemars(with = "Base<MetaObject>"))]
     pub base: Base<OrderMap<String, Value>>,
     pub documentation_options: Option<DocumentationOptionsDict>,
 }

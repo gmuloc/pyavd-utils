@@ -6,7 +6,7 @@ use avdschema::Store;
 use log::debug;
 use serde_json::Value;
 use yaml_parser::Node;
-use yaml_parser::parse;
+use yaml_parser::parse_with_source;
 
 use crate::context::Configuration;
 use crate::context::Context;
@@ -49,7 +49,7 @@ where
     fn validate_value(
         &self,
         value: &V,
-        schema_name: &str,
+        schema_name: avdschema::SchemaName,
         configuration: Option<&Configuration>,
     ) -> Result<ValidationOutput<V::Coerced>, StoreValidateError>;
 }
@@ -59,14 +59,23 @@ pub trait StoreValidateInput {
     fn validate_json(
         &self,
         json: &str,
-        schema_name: &str,
+        schema_name: avdschema::SchemaName,
         configuration: Option<&Configuration>,
     ) -> Result<InputValidationResult<Value>, StoreValidateError>;
 
     fn validate_yaml(
         &self,
         yaml: &str,
-        schema_name: &str,
+        schema_name: avdschema::SchemaName,
+        configuration: Option<&Configuration>,
+    ) -> Result<YamlValidationResult<Node<'static>>, StoreValidateError>;
+
+    /// Parse and validate YAML while preserving the caller-provided source identifier.
+    fn validate_yaml_with_source(
+        &self,
+        yaml: &str,
+        source: Option<std::sync::Arc<str>>,
+        schema_name: avdschema::SchemaName,
         configuration: Option<&Configuration>,
     ) -> Result<YamlValidationResult<Node<'static>>, StoreValidateError>;
 }
@@ -78,14 +87,14 @@ where
     fn validate_value(
         &self,
         value: &V,
-        schema_name: &str,
+        schema_name: avdschema::SchemaName,
         configuration: Option<&Configuration>,
     ) -> Result<ValidationOutput<V::Coerced>, StoreValidateError> {
         debug!("Validating value");
         let mut ctx = Context::new(configuration);
-        let schema = self.get(schema_name).ok_or_else(|| {
-            avdschema::SchemaStoreError::InvalidSchemaName(schema_name.to_owned())
-        })?;
+        let schema = self
+            .get(schema_name)
+            .ok_or(avdschema::SchemaStoreError::InvalidSchemaName(schema_name))?;
         let coerced = Validator::new(self, &mut ctx).validate(schema, value);
         debug!("Validating value done");
         Ok(ValidationOutput {
@@ -99,13 +108,13 @@ impl StoreValidateInput for Store {
     fn validate_json(
         &self,
         json: &str,
-        schema_name: &str,
+        schema_name: avdschema::SchemaName,
         configuration: Option<&Configuration>,
     ) -> Result<InputValidationResult<Value>, StoreValidateError> {
         debug!("Validating JSON");
-        let _ = self.get(schema_name).ok_or_else(|| {
-            avdschema::SchemaStoreError::InvalidSchemaName(schema_name.to_owned())
-        })?;
+        let _ = self
+            .get(schema_name)
+            .ok_or(avdschema::SchemaStoreError::InvalidSchemaName(schema_name))?;
         let value: Value = match serde_json::from_str(json) {
             Ok(value) => value,
             Err(parse_error) => {
@@ -134,14 +143,24 @@ impl StoreValidateInput for Store {
     fn validate_yaml(
         &self,
         yaml: &str,
-        schema_name: &str,
+        schema_name: avdschema::SchemaName,
+        configuration: Option<&Configuration>,
+    ) -> Result<YamlValidationResult<Node<'static>>, StoreValidateError> {
+        self.validate_yaml_with_source(yaml, None, schema_name, configuration)
+    }
+
+    fn validate_yaml_with_source(
+        &self,
+        yaml: &str,
+        source: Option<std::sync::Arc<str>>,
+        schema_name: avdschema::SchemaName,
         configuration: Option<&Configuration>,
     ) -> Result<YamlValidationResult<Node<'static>>, StoreValidateError> {
         debug!("Validating YAML");
-        let _ = self.get(schema_name).ok_or_else(|| {
-            avdschema::SchemaStoreError::InvalidSchemaName(schema_name.to_owned())
-        })?;
-        let (yaml_docs, parse_errors) = parse(yaml);
+        let _ = self
+            .get(schema_name)
+            .ok_or(avdschema::SchemaStoreError::InvalidSchemaName(schema_name))?;
+        let (yaml_docs, parse_errors) = parse_with_source(yaml, source);
         debug!("Deserialization of YAML done");
 
         let input_diagnostics = parse_errors
@@ -193,7 +212,7 @@ mod tests {
     fn get_null_contract_archive() -> Store {
         Store::from_json(
             r#"{
-                "test": {
+                "cv_deploy": {
                     "type": "dict",
                     "keys": {
                         "boolean": {"type": "bool"},
@@ -212,15 +231,16 @@ mod tests {
     fn validate_yaml_err() {
         let input = "key3:\n  some_key: some_value\n";
         let store = get_test_archive();
-        let result = store.validate_yaml(input, "avd_design", None);
+        let result = store.validate_yaml(input, avdschema::SchemaName::AvdDesign, None);
         assert!(result.is_ok());
         let output = result.unwrap();
-        assert!(output.input_diagnostics.is_empty());
+        assert_eq!(output.input_diagnostics.as_slice(), []);
         assert_eq!(output.documents.len(), 1);
-        assert!(output.documents[0].result.infos.is_empty());
+        assert_eq!(output.documents[0].result.infos.as_slice(), []);
         assert_eq!(
             output.documents[0].result.errors,
             vec![Feedback {
+                source: None,
                 path: vec!["key3".into()].into(),
                 span: Some(SourceSpan { start: 8, end: 28 }),
                 issue: Violation::InvalidType {
@@ -236,13 +256,14 @@ mod tests {
     fn validate_yaml_invalid_schema() {
         let input = "";
         let store = get_test_archive();
-        let result = store.validate_yaml(input, "invalid_schema", None);
+        let result =
+            store.validate_yaml(input, avdschema::SchemaName::EosDesignsFactsProtocol, None);
         assert!(matches!(
             result,
             Err(StoreValidateError::SchemaStore(
                 avdschema::SchemaStoreError::InvalidSchemaName(schema)
             ))
-                if schema == "invalid_schema"
+                if schema == avdschema::SchemaName::EosDesignsFactsProtocol
         ));
     }
 
@@ -250,7 +271,7 @@ mod tests {
     fn validate_yaml_parse_error_is_returned_as_feedback() {
         let input = "[\n---\nfoo: bar\n";
         let store = get_test_archive();
-        let result = store.validate_yaml(input, "avd_design", None);
+        let result = store.validate_yaml(input, avdschema::SchemaName::AvdDesign, None);
         assert!(result.is_ok());
         let output = result.unwrap();
 
@@ -272,7 +293,7 @@ mod tests {
     fn validate_yaml_parse_error_without_document_is_returned_as_feedback() {
         let input = "*undefined_alias";
         let store = get_test_archive();
-        let result = store.validate_yaml(input, "avd_design", None);
+        let result = store.validate_yaml(input, avdschema::SchemaName::AvdDesign, None);
         assert!(result.is_ok());
         let output = result.unwrap();
 
@@ -294,14 +315,15 @@ mod tests {
     fn validate_yaml_multiple_documents() {
         let input = "foo: bar\n---\nkey3:\n  some_key: some_value\n";
         let store = get_test_archive();
-        let result = store.validate_yaml(input, "avd_design", None);
+        let result = store.validate_yaml(input, avdschema::SchemaName::AvdDesign, None);
         assert!(result.is_ok());
         let output = result.unwrap();
         assert_eq!(output.documents.len(), 2);
-        assert!(output.documents[0].result.errors.is_empty());
+        assert_eq!(output.documents[0].result.errors.as_slice(), []);
         assert_eq!(
             output.documents[1].result.errors,
             vec![Feedback {
+                source: None,
                 path: vec!["key3".into()].into(),
                 span: Some(SourceSpan { start: 21, end: 41 }),
                 issue: Violation::InvalidType {
@@ -323,12 +345,16 @@ mod tests {
             ..Default::default()
         };
         let result = store
-            .validate_yaml(input, "avd_design", Some(&configuration))
+            .validate_yaml(
+                input,
+                avdschema::SchemaName::AvdDesign,
+                Some(&configuration),
+            )
             .unwrap();
 
-        assert!(result.input_diagnostics.is_empty());
+        assert_eq!(result.input_diagnostics.as_slice(), []);
         assert_eq!(result.documents.len(), 2);
-        assert!(result.documents[0].result.errors.is_empty());
+        assert_eq!(result.documents[0].result.errors.as_slice(), []);
         assert_eq!(
             result.documents[0]
                 .coerced
@@ -336,10 +362,11 @@ mod tests {
                 .and_then(|node| node.get("key3")),
             Some(&Node::new(
                 yaml_parser::Value::String("123".to_owned().into()),
-                yaml_parser::Span::new(6..9)
+                yaml_parser::Span::new(6..9),
+                None
             ))
         );
-        assert!(result.documents[1].result.errors.is_empty());
+        assert_eq!(result.documents[1].result.errors.as_slice(), []);
         assert_eq!(
             result.documents[1]
                 .coerced
@@ -347,7 +374,8 @@ mod tests {
                 .and_then(|node| node.get("key3")),
             Some(&Node::new(
                 yaml_parser::Value::String("456".to_owned().into()),
-                yaml_parser::Span::new(20..23)
+                yaml_parser::Span::new(20..23),
+                None
             ))
         );
     }
@@ -356,13 +384,14 @@ mod tests {
     fn validate_json_invalid_schema() {
         let input = "{}";
         let store = get_test_archive();
-        let result = store.validate_json(input, "invalid_schema", None);
+        let result =
+            store.validate_json(input, avdschema::SchemaName::EosDesignsFactsProtocol, None);
         assert!(matches!(
             result,
             Err(StoreValidateError::SchemaStore(
                 avdschema::SchemaStoreError::InvalidSchemaName(schema)
             ))
-                if schema == "invalid_schema"
+                if schema == avdschema::SchemaName::EosDesignsFactsProtocol
         ));
     }
 
@@ -376,11 +405,15 @@ mod tests {
             ..Default::default()
         };
         let result = store
-            .validate_json(input, "avd_design", Some(&configuration))
+            .validate_json(
+                input,
+                avdschema::SchemaName::AvdDesign,
+                Some(&configuration),
+            )
             .unwrap();
 
-        assert!(result.input_diagnostics.is_empty());
-        assert!(result.document.result.errors.is_empty());
+        assert_eq!(result.input_diagnostics.as_slice(), []);
+        assert_eq!(result.document.result.errors.as_slice(), []);
         assert_eq!(
             result.document.coerced,
             Some(serde_json::json!({ "key3": "123" }))
@@ -391,10 +424,12 @@ mod tests {
     fn validate_json_parse_error_is_returned_as_feedback() {
         let input = "{\"foo\":";
         let store = get_test_archive();
-        let result = store.validate_json(input, "avd_design", None).unwrap();
-        assert!(result.document.result.errors.is_empty());
-        assert!(result.document.result.warnings.is_empty());
-        assert!(result.document.result.infos.is_empty());
+        let result = store
+            .validate_json(input, avdschema::SchemaName::AvdDesign, None)
+            .unwrap();
+        assert_eq!(result.document.result.errors.as_slice(), []);
+        assert_eq!(result.document.result.warnings.as_slice(), []);
+        assert_eq!(result.document.result.infos.as_slice(), []);
         assert!(matches!(
             result.input_diagnostics.as_slice(),
             [InputDiagnostic::ParseDiagnostic(parse_diagnostic)]
@@ -408,13 +443,14 @@ mod tests {
     fn validate_value_invalid_schema() {
         let input = serde_json::json!({});
         let store = get_test_archive();
-        let result = store.validate_value(&input, "invalid_schema", None);
+        let result =
+            store.validate_value(&input, avdschema::SchemaName::EosDesignsFactsProtocol, None);
         assert!(matches!(
             result,
             Err(StoreValidateError::SchemaStore(
                 avdschema::SchemaStoreError::InvalidSchemaName(schema)
             ))
-                if schema == "invalid_schema"
+                if schema == avdschema::SchemaName::EosDesignsFactsProtocol
         ));
     }
 
@@ -428,10 +464,14 @@ mod tests {
             ..Default::default()
         };
         let result = store
-            .validate_value(&input, "avd_design", Some(&configuration))
+            .validate_value(
+                &input,
+                avdschema::SchemaName::AvdDesign,
+                Some(&configuration),
+            )
             .unwrap();
 
-        assert!(result.result.errors.is_empty());
+        assert_eq!(result.result.errors.as_slice(), []);
         assert_eq!(result.coerced, Some(serde_json::json!({ "key3": "123" })));
     }
 
@@ -451,9 +491,9 @@ mod tests {
         };
 
         let allowed = store
-            .validate_value(&input, "test", Some(&allow_nulls))
+            .validate_value(&input, avdschema::SchemaName::CvDeploy, Some(&allow_nulls))
             .unwrap();
-        assert!(allowed.result.errors.is_empty());
+        assert_eq!(allowed.result.errors.as_slice(), []);
         assert_eq!(allowed.coerced, Some(input.clone()));
 
         let restrict_nulls = Configuration {
@@ -462,7 +502,11 @@ mod tests {
             ..Default::default()
         };
         let restricted = store
-            .validate_value(&input, "test", Some(&restrict_nulls))
+            .validate_value(
+                &input,
+                avdschema::SchemaName::CvDeploy,
+                Some(&restrict_nulls),
+            )
             .unwrap();
         let errors_by_path = restricted
             .result
@@ -496,17 +540,17 @@ mod tests {
     fn relaxed_reference_suppresses_nested_required_key_errors() {
         let store = Store::from_json(
             r#"{
-                "base": {
+                "cv_deploy": {
                     "type": "dict",
                     "keys": {"required": {"type": "str", "required": true}}
                 },
-                "test": {
+                "eos_designs_facts_protocol": {
                     "type": "dict",
                     "keys": {
-                        "strict": {"type": "dict", "$ref": "base#"},
+                        "strict": {"type": "dict", "$ref": "cv_deploy#"},
                         "relaxed": {
                             "type": "dict",
-                            "$ref": "base#",
+                            "$ref": "cv_deploy#",
                             "relaxed_validation": true
                         }
                     }
@@ -517,7 +561,7 @@ mod tests {
         let output = store
             .validate_value(
                 &serde_json::json!({"strict": {}, "relaxed": {}}),
-                "test",
+                avdschema::SchemaName::EosDesignsFactsProtocol,
                 None,
             )
             .unwrap();
@@ -525,6 +569,7 @@ mod tests {
         assert_eq!(
             output.result.errors,
             vec![Feedback {
+                source: None,
                 path: "strict".into(),
                 span: None,
                 issue: Violation::MissingRequiredKey {
@@ -539,10 +584,191 @@ mod tests {
     fn yaml_feedback_span_is_populated() {
         let input = "key3:\n  some_key: some_value\n";
         let store = get_test_archive();
-        let result = store.validate_yaml(input, "avd_design", None).unwrap();
+        let result = store
+            .validate_yaml(input, avdschema::SchemaName::AvdDesign, None)
+            .unwrap();
         let Some(feedback) = result.documents[0].result.errors.first() else {
             panic!("expected validation feedback")
         };
         assert!(feedback.span.is_some());
+    }
+
+    #[test]
+    fn yaml_feedback_distinguishes_key_value_and_container_sources() {
+        let store = Store::from_json(
+            r#"{"cv_deploy": {"type": "dict", "keys": {
+            "number": {"type": "int"},
+            "old": {"type": "str", "deprecation": {"warning": true}},
+            "gone": {"type": "str", "deprecation": {"warning": true, "removed": true}},
+            "required": {"type": "str", "required": true}
+        }}}"#,
+        )
+        .unwrap();
+        let (mut documents, errors) = parse_with_source(
+            "number: nope\nold: value\ngone: value\nunexpected: value\n",
+            Some("container-fixture".into()),
+        );
+        assert_eq!(errors.as_slice(), []);
+        let document = &mut documents[0];
+        let yaml_parser::Value::Mapping(pairs) = &mut document.value else {
+            panic!("expected mapping");
+        };
+        // Model a merged entry whose key and value came from different fragments.
+        for pair in pairs {
+            pair.key.source = Some("key-fixture".into());
+            pair.value.source = Some("value-fixture".into());
+        }
+        let output = store
+            .validate_value(document, avdschema::SchemaName::CvDeploy, None)
+            .unwrap();
+        assert_eq!(output.result.errors.len(), 4);
+        for error in output.result.errors {
+            let expected_source = match error.issue {
+                crate::feedback::ErrorIssue::Violation(Violation::MissingRequiredKey {
+                    ..
+                }) => "container-fixture",
+                crate::feedback::ErrorIssue::Violation(
+                    Violation::UnexpectedKey() | Violation::Removed(_),
+                ) => "key-fixture",
+                _ => "value-fixture",
+            };
+            assert_eq!(error.source.as_deref(), Some(expected_source));
+            assert!(error.span.is_some());
+        }
+        assert_eq!(output.result.warnings.len(), 1);
+        assert_eq!(
+            output.result.warnings[0].source.as_deref(),
+            Some("key-fixture")
+        );
+        assert!(output.result.warnings[0].span.is_some());
+    }
+
+    #[test]
+    fn source_aware_yaml_validation_preserves_sources_in_feedback_and_coerced_output() {
+        let source: std::sync::Arc<str> = "fixture-a".into();
+        let config = Configuration {
+            return_coerced_data: true,
+            return_coercion_infos: true,
+            ..Default::default()
+        };
+        let store = get_test_archive();
+        let result = store
+            .validate_yaml_with_source(
+                "key3: 123",
+                Some(source.clone()),
+                avdschema::SchemaName::AvdDesign,
+                Some(&config),
+            )
+            .unwrap();
+        let document = &result.documents[0];
+        assert_eq!(document.result.infos.len(), 1);
+        assert_eq!(
+            document.result.infos[0].source.as_deref(),
+            Some("fixture-a")
+        );
+        assert!(document.result.infos[0].span.is_some());
+        let coerced = document.coerced.as_ref().unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            coerced.source.as_ref().unwrap(),
+            &source
+        ));
+        let yaml_parser::Value::Mapping(pairs) = &coerced.value else {
+            panic!("expected mapping");
+        };
+        assert!(std::sync::Arc::ptr_eq(
+            pairs[0].key.source.as_ref().unwrap(),
+            &source
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            pairs[0].value.source.as_ref().unwrap(),
+            &source
+        ));
+
+        let json = store
+            .validate_json(r#"{"key3": {}}"#, avdschema::SchemaName::AvdDesign, None)
+            .unwrap();
+        assert_ne!(json.document.result.errors.as_slice(), []);
+        for feedback in json.document.result.errors {
+            assert!(feedback.source.is_none());
+            assert!(feedback.span.is_none());
+        }
+    }
+
+    #[test]
+    fn duplicate_keys_keep_each_key_source() {
+        let store = Store::from_json(
+            r#"{"cv_deploy": {"type": "dict", "keys": {"number": {"type": "int"}}}}"#,
+        )
+        .unwrap();
+        let (mut documents, errors) = yaml_parser::parse("number: 1\nnumber: 2\n");
+        assert_eq!(errors.as_slice(), []);
+        let document = &mut documents[0];
+        let yaml_parser::Value::Mapping(pairs) = &mut document.value else {
+            panic!("expected mapping");
+        };
+        pairs[0].key.source = Some("fixture-a".into());
+        pairs[1].key.source = Some("fixture-b".into());
+        let output = store
+            .validate_value(document, avdschema::SchemaName::CvDeploy, None)
+            .unwrap();
+        assert_eq!(output.result.errors.len(), 2);
+        let sources: Vec<_> = output
+            .result
+            .errors
+            .iter()
+            .map(|feedback| feedback.source.as_deref())
+            .collect();
+        assert_eq!(sources, vec![Some("fixture-a"), Some("fixture-b")]);
+    }
+
+    #[test]
+    fn uniqueness_feedback_preserves_both_sources() {
+        let store = Store::from_json(
+            r#"{"cv_deploy": {"type": "dict", "keys": {
+            "items": {"type": "list", "primary_key": "name", "items": {
+                "type": "dict", "keys": {"name": {"type": "str"}}
+            }}
+        }}}"#,
+        )
+        .unwrap();
+        let (mut documents, errors) = parse_with_source(
+            "items: [{name: same}, {name: same}]",
+            Some("fixture-a".into()),
+        );
+        assert_eq!(errors.as_slice(), []);
+        let document = &mut documents[0];
+        let yaml_parser::Value::Mapping(root) = &mut document.value else {
+            panic!("expected mapping");
+        };
+        let yaml_parser::Value::Sequence(items) = &mut root[0].value.value else {
+            panic!("expected sequence");
+        };
+        let yaml_parser::Value::Mapping(second) = &mut items[1].node.value else {
+            panic!("expected mapping");
+        };
+        second[0].value.source = Some("fixture-b".into());
+        let output = store
+            .validate_value(document, avdschema::SchemaName::CvDeploy, None)
+            .unwrap();
+        assert_eq!(output.result.errors.len(), 2);
+        for (feedback, (source, other)) in output
+            .result
+            .errors
+            .iter()
+            .zip([("fixture-a", "fixture-b"), ("fixture-b", "fixture-a")])
+        {
+            assert_eq!(feedback.source.as_deref(), Some(source));
+            let crate::feedback::ErrorIssue::Violation(Violation::ValueNotUnique {
+                other_source,
+                other_span,
+                ..
+            }) = &feedback.issue
+            else {
+                panic!("expected uniqueness violation");
+            };
+            assert_eq!(other_source.as_deref(), Some(other));
+            assert!(feedback.span.is_some());
+            assert!(other_span.is_some());
+        }
     }
 }

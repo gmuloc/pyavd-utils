@@ -37,18 +37,25 @@ impl Context {
         value: &V,
         error: impl Into<ErrorIssue>,
     ) {
-        self.add_error_with_span(state, value.source_span(), error);
+        self.add_error_with_span(
+            state,
+            value.source_span(),
+            value.source().map(AsRef::as_ref),
+            error,
+        );
     }
 
     pub(crate) fn add_error_with_span(
         &mut self,
         state: &ValidationState,
         span: Option<SourceSpan>,
+        source: Option<&str>,
         error: impl Into<ErrorIssue>,
     ) {
         self.result.errors.push(Feedback {
             path: state.path.clone(),
             span,
+            source: source.map(str::to_owned),
             issue: error.into(),
         });
     }
@@ -57,11 +64,13 @@ impl Context {
         &mut self,
         state: &ValidationState,
         span: Option<SourceSpan>,
+        source: Option<&str>,
         warning: impl Into<WarningIssue>,
     ) {
         self.result.warnings.push(Feedback {
             path: state.path.clone(),
             span,
+            source: source.map(str::to_owned),
             issue: warning.into(),
         });
     }
@@ -75,6 +84,7 @@ impl Context {
         self.result.infos.push(Feedback {
             path: state.path.clone(),
             span: value.source_span(),
+            source: value.source().map(ToString::to_string),
             issue: info.into(),
         });
     }
@@ -116,40 +126,43 @@ impl Context {
         }
     }
 
-    pub(crate) fn add_duplicate_value_violation_pair_for<
-        A: ValidatableValue,
-        B: ValidatableValue,
-    >(
+    pub(crate) fn add_duplicate_value_violation_pair(
         &mut self,
         state: &ValidationState,
-        value_a: &A,
-        trail_a: &[String],
-        value_b: &B,
-        trail_b: &[String],
+        location_a: &ValueLocation,
+        location_b: &ValueLocation,
     ) {
-        // Violation from A's perspective (A sees B as duplicate)
-        let violation_a = Feedback {
-            path: state.path.clone_with_slice(trail_a),
-            span: value_a.source_span(),
-            issue: Violation::ValueNotUnique {
-                other_path: state.path.clone_with_slice(trail_b),
-                other_span: value_b.source_span(),
-            }
-            .into(),
-        };
+        for (location, other) in [(location_a, location_b), (location_b, location_a)] {
+            self.result.errors.push(Feedback {
+                path: state.path.clone_with_slice(&location.trail),
+                span: location.span.clone(),
+                source: location.source.as_deref().map(str::to_owned),
+                issue: Violation::ValueNotUnique {
+                    other_path: state.path.clone_with_slice(&other.trail),
+                    other_span: other.span.clone(),
+                    other_source: other.source.as_deref().map(str::to_owned),
+                }
+                .into(),
+            });
+        }
+    }
+}
 
-        // Violation from B's perspective (B sees A as duplicate)
-        let violation_b = Feedback {
-            path: state.path.clone_with_slice(trail_b),
-            span: value_b.source_span(),
-            issue: Violation::ValueNotUnique {
-                other_path: state.path.clone_with_slice(trail_a),
-                other_span: value_a.source_span(),
-            }
-            .into(),
-        };
+/// Relative diagnostic location retained after a temporary value view is dropped.
+#[derive(Debug)]
+pub(crate) struct ValueLocation {
+    trail: Vec<String>,
+    span: Option<SourceSpan>,
+    source: Option<Arc<str>>,
+}
 
-        self.result.errors.extend([violation_a, violation_b]);
+impl ValueLocation {
+    pub(crate) fn new<V: ValidatableValue>(trail: Vec<String>, value: &V) -> Self {
+        Self {
+            trail,
+            span: value.source_span(),
+            source: value.source().cloned(),
+        }
     }
 }
 
@@ -179,12 +192,12 @@ impl ValidationState {
 #[derive(Clone, Debug, Default)]
 pub struct Configuration {
     /// Optional caller-supplied dynamic key overrides keyed by concrete input key.
-    /// The override value is the schema dynamic-key path that should be used for that key.
+    /// The override value identifies the source whose schema should be used for that key.
     /// This is used by the LSP when interpreting # comments on keys.
     /// Stored behind Arc so cloning Configuration for each new Context stays cheap.
     pub dynamic_key_overrides: Option<Arc<DynamicKeyOverrides>>,
     pub ignore_required_keys_on_root_dict: bool,
-    /// By default Null/None values are ignored no matter which data type is expected.
+    /// By default Null/None values are ignored on optional fields no matter which data type is expected.
     /// Setting this will instead emit type errors for Null values.
     pub restrict_null_values: bool,
     /// When true, validation returns coerced data with types adjusted according to the schema.
@@ -203,4 +216,10 @@ pub struct ValidationResult {
     pub errors: Vec<Feedback<ErrorIssue>>,
     pub warnings: Vec<Feedback<WarningIssue>>,
     pub infos: Vec<Feedback<InfoIssue>>,
+    /// Non-static input keys and the schema identifiers used to validate them.
+    ///
+    /// Absent and static keys are excluded. Present values may be null or invalid;
+    /// errors must still be checked.
+    /// Reuse it only with the same schema store and root that produced this result.
+    pub resolved_root_keys: avdschema::ResolvedRootKeys,
 }

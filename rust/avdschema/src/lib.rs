@@ -5,11 +5,12 @@
 //! AVD schema source models and compiled runtime views.
 //!
 //! [`StoreSource`] and the `Source*` schema types are the authoring representation
-//! deserialized from JSON, YAML, and compressed schema sources. Compilation resolves
-//! references and inherited layers into typed, deduplicated tables. [`Store`] owns or
-//! memory-maps those tables and is the canonical representation used by validation and
-//! schema navigation. Runtime nodes are exposed as borrowed [`SchemaView`] variants and
-//! typed child views; a view cannot outlive its store.
+//! deserialized from JSON, YAML, and compressed schema sources. Named schema roots use
+//! [`dict::SourceRootDict`], while recursive child schemas use [`any::SourceSchema`]. Compilation
+//! resolves references and inherited layers into typed, deduplicated tables. [`Store`] owns or
+//! memory-maps those tables and is the canonical representation used by validation and schema
+//! navigation. Runtime nodes are exposed as borrowed [`SchemaView`] variants and typed child
+//! views; a view cannot outlive its store.
 //!
 //! [`Store::from_file`] memory-maps compiled archives. [`Store::from_json`] and
 //! [`Store::from_gz_bytes`] compile ad-hoc schema sources into process-owned
@@ -19,11 +20,16 @@
 //! immutable; only derived regular expressions are cached per process.
 //!
 //! Schema defaults remain borrowed metadata and are never inserted into validated input data.
-//! Concrete dynamic keys depend on input data, so [`resolve_dynamic_keys`] resolves them per
+//! Concrete dynamic keys depend on input data, so [`resolve_root_keys`] resolves them per
 //! operation instead of storing them in the archive.
+//!
+//! [`SchemaPath`] addresses source declarations and effective occurrences using typed
+//! [`SchemaPathElement`] edges. It is distinct from a path through validated input data:
+//! list items have no index and dynamic edges identify a [`DynamicKeySource`], not a concrete
+//! input key. Authored `$ref` strings are parsed when source models are deserialized;
+//! compilation resolves the resulting typed addresses against the source store.
 // TODO: Reevaluate the allow
 #![allow(
-    clippy::empty_structs_with_brackets,
     clippy::empty_enum_variants_with_brackets,
     clippy::iter_over_hash_type,
     clippy::impl_trait_in_params,
@@ -31,15 +37,13 @@
     clippy::module_name_repetitions,
     clippy::multiple_inherent_impl,
     clippy::partial_pub_fields,
-    clippy::pub_underscore_fields,
-    clippy::redundant_type_annotations,
-    clippy::used_underscore_binding,
-    clippy::unwrap_used,
     clippy::tests_outside_test_module,
     reason = "Existing schema models and feature-gated shared test helpers predate workspace lint inheritance"
 )]
 #![deny(unused_crate_dependencies)]
 
+#[cfg(test)]
+use criterion as _;
 // Enable the targeted Unicode Perl tables used by fancy-regex without enabling
 // its broad Unicode property tables.
 use regex_automata as _;
@@ -54,6 +58,8 @@ mod generation;
     reason = "Legacy schema inheritance API predates missing-doc enforcement."
 )]
 mod inherit;
+#[cfg(feature = "metaschema")]
+mod metaschema;
 mod navigation;
 #[allow(
     missing_docs,
@@ -65,6 +71,10 @@ mod resolve;
     reason = "Legacy source schema model API predates missing-doc enforcement."
 )]
 mod schema;
+mod schema_key;
+mod schema_name;
+mod schema_path;
+mod source_layers;
 #[allow(
     missing_docs,
     reason = "Legacy schema source loading API predates missing-doc enforcement."
@@ -78,19 +88,30 @@ mod store;
 mod utils;
 mod views;
 
+pub use self::compiled::ArchivedSchemaId;
 pub use self::compiled::CompileError;
 pub use self::compiled::SchemaDiagnostic;
 pub use self::compiled::SchemaDiagnostics;
-pub use self::compiled::SchemaId;
+#[cfg(feature = "generation")]
+pub use self::generation::DocumentationGenerationError;
 #[cfg(feature = "generation")]
 pub use self::generation::GenerationError;
 #[cfg(feature = "generation")]
+pub use self::generation::SchemaExplorerRow;
+#[cfg(feature = "generation")]
+pub use self::generation::generate_markdown_documentation;
+#[cfg(feature = "generation")]
 pub use self::generation::generate_python_models;
 #[cfg(feature = "generation")]
-pub use self::generation::generate_python_models_projection;
+pub use self::generation::generate_schema_explorer_rows;
 pub use self::inherit::Inherit;
+#[cfg(feature = "metaschema")]
+pub use self::metaschema::generate_metaschema_json;
+pub use self::navigation::ResolvedKeys;
+pub use self::navigation::ResolvedRootKeys;
+pub use self::navigation::SchemaInfo;
 pub use self::navigation::SchemaPathError;
-pub use self::navigation::resolve_dynamic_keys;
+pub use self::navigation::resolve_root_keys;
 pub use self::resolve::errors::SchemaResolverError;
 pub use self::resolve::walker::SchemaWalkError;
 pub use self::schema::any;
@@ -98,9 +119,18 @@ pub use self::schema::base;
 pub use self::schema::boolean;
 pub use self::schema::dict;
 pub use self::schema::dict::DynamicKeyOverrides;
+pub use self::schema::dict::dynamic_keys::DynamicKeySource;
+pub use self::schema::dict::dynamic_keys::UnsupportedDynamicKeySource;
 pub use self::schema::int;
 pub use self::schema::list;
 pub use self::schema::str;
+pub use self::schema_key::InvalidSchemaKey;
+pub use self::schema_key::SchemaKey;
+pub use self::schema_name::InvalidSchemaName;
+pub use self::schema_name::SchemaName;
+pub use self::schema_path::SchemaPath;
+pub use self::schema_path::SchemaPathElement;
+pub use self::schema_path::SchemaPathParseError;
 pub use self::source_store::SchemaStoreError;
 pub use self::source_store::StoreSource;
 pub use self::store::Store;
@@ -111,9 +141,7 @@ pub use self::utils::load::Load;
 pub use self::utils::load::LoadError;
 #[cfg(feature = "dump_load_files")]
 pub use self::utils::load::LoadFromFragments;
-pub use self::utils::schema_data::SchemaDataMapping;
-pub use self::utils::schema_data::SchemaDataSequence;
-pub use self::utils::schema_data::SchemaDataValue;
+pub use self::views::AvdDesignRootView;
 pub use self::views::BoolView;
 pub use self::views::CommonView;
 pub use self::views::DeprecationView;

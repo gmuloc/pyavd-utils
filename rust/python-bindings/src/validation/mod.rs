@@ -16,15 +16,18 @@ pub(crate) mod _validation {
     use ::validation::StoreValidate as _;
     use ::validation::StoreValidateInput as _;
     use ::validation::feedback::InputDiagnostic;
+    use avdschema::SchemaName;
     use avdschema::Store;
     use avdschema::StoreSource;
-    use avdschema::any::SourceSchema;
     use log::debug;
+    use pyo3::Py;
     use pyo3::PyResult;
+    use pyo3::Python;
     use pyo3::pyclass;
     use pyo3::pyfunction;
     use pyo3::pymethods;
 
+    use crate::schema_store::_schema_store::ResolvedRootKeys;
     use crate::schema_store::get_store;
     use crate::validation::errors::ValidationPyError;
 
@@ -44,7 +47,8 @@ pub(crate) mod _validation {
         ValidationStoreNotInitializedError,
     };
 
-    const ADHOC_SCHEMA_NAME: &str = "__adhoc__";
+    // Use a supported schema identity for locally compiled definitions.
+    const ADHOC_SCHEMA_NAME: SchemaName = SchemaName::CvDeploy;
 
     fn invalid_json_in_data_err(message: impl std::fmt::Display) -> pyo3::PyErr {
         ValidationPyError::InvalidJsonData(message.to_string()).into()
@@ -58,11 +62,30 @@ pub(crate) mod _validation {
         })
     }
 
+    /// Zero-based byte range in the original uncompressed UTF-8 input.
+    #[pyclass(from_py_object, frozen, get_all)]
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) struct SourceSpan {
+        pub start: usize,
+        pub end: usize,
+    }
+
+    impl From<::validation::feedback::SourceSpan> for SourceSpan {
+        fn from(span: ::validation::feedback::SourceSpan) -> Self {
+            Self {
+                start: span.start,
+                end: span.end,
+            }
+        }
+    }
+
     #[pyclass(from_py_object, frozen, get_all)]
     #[derive(Clone)]
     pub(crate) struct Violation {
         pub message: String,
         pub path: Vec<String>,
+        pub source: Option<String>,
+        pub span: Option<SourceSpan>,
     }
 
     #[pyclass(from_py_object, frozen, get_all)]
@@ -70,6 +93,8 @@ pub(crate) mod _validation {
     pub(crate) struct Deprecation {
         pub message: String,
         pub path: Vec<String>,
+        pub source: Option<String>,
+        pub span: Option<SourceSpan>,
         pub removed: bool,
         pub version: Option<String>,
         pub replacement: Option<String>,
@@ -82,6 +107,8 @@ pub(crate) mod _validation {
     pub(crate) struct IgnoredEosConfigKey {
         pub message: String,
         pub path: Vec<String>,
+        pub source: Option<String>,
+        pub span: Option<SourceSpan>,
     }
 
     #[pyclass(from_py_object, get_all, set_all)]
@@ -124,9 +151,13 @@ pub(crate) mod _validation {
         }
     }
 
-    #[pyclass(from_py_object, frozen, get_all)]
-    #[derive(Clone, Default)]
+    #[pyclass(frozen, get_all)]
     pub(crate) struct ValidationResult {
+        /// Resolved dynamic root keys for use with `schema_store.get_schema_info`.
+        ///
+        /// AVD Design returns this object even when no dynamic keys match.
+        /// Other schemas return `None`.
+        pub resolved_root_keys: Option<Py<ResolvedRootKeys>>,
         pub violations: Vec<Violation>,
         pub deprecations: Vec<Deprecation>,
         pub ignored_eos_config_keys: Vec<IgnoredEosConfigKey>,
@@ -134,10 +165,26 @@ pub(crate) mod _validation {
 
     impl ValidationResult {
         pub(crate) fn from_validation_result(
+            py: Python<'_>,
             value: ::validation::ValidationResult,
+            schema_name: SchemaName,
         ) -> PyResult<ValidationResult> {
-            let mut result = ValidationResult::default();
+            let mut result = ValidationResult {
+                resolved_root_keys: if schema_name == SchemaName::AvdDesign {
+                    Some(Py::new(
+                        py,
+                        ResolvedRootKeys::from(value.resolved_root_keys),
+                    )?)
+                } else {
+                    None
+                },
+                violations: Vec::new(),
+                deprecations: Vec::new(),
+                ignored_eos_config_keys: Vec::new(),
+            };
             for feedback in value.errors {
+                let source = feedback.source;
+                let span = feedback.span.map(SourceSpan::from);
                 match feedback.issue {
                     ::validation::feedback::ErrorIssue::Violation(
                         ::validation::feedback::Violation::Removed(removed),
@@ -147,10 +194,14 @@ pub(crate) mod _validation {
                         result.violations.push(Violation {
                             message: message.clone(),
                             path: path.clone(),
+                            source: source.clone(),
+                            span: span.clone(),
                         });
                         result.deprecations.push(Deprecation {
                             message,
                             path,
+                            source,
+                            span,
                             removed: true,
                             version: removed.version.into(),
                             replacement: removed.replacement.into(),
@@ -162,6 +213,8 @@ pub(crate) mod _validation {
                         result.violations.push(Violation {
                             message: violation.to_string(),
                             path: feedback.path.into(),
+                            source,
+                            span,
                         });
                     }
                     ::validation::feedback::ErrorIssue::InternalError { message } => {
@@ -172,11 +225,15 @@ pub(crate) mod _validation {
                 }
             }
             for feedback in value.warnings {
+                let source = feedback.source;
+                let span = feedback.span.map(SourceSpan::from);
                 match feedback.issue {
                     ::validation::feedback::WarningIssue::Deprecated(deprecated) => {
                         result.deprecations.push(Deprecation {
                             message: deprecated.to_string(),
                             path: feedback.path.into(),
+                            source,
+                            span,
                             removed: false,
                             version: deprecated.version.into(),
                             replacement: deprecated.replacement.into(),
@@ -188,6 +245,8 @@ pub(crate) mod _validation {
                         result.ignored_eos_config_keys.push(IgnoredEosConfigKey {
                             message: ignored.to_string(),
                             path: feedback.path.into(),
+                            source,
+                            span,
                         });
                     }
                 }
@@ -198,15 +257,16 @@ pub(crate) mod _validation {
 
     #[pyclass(frozen, get_all)]
     pub(crate) struct ValidatedDataResult {
-        pub validation_result: ValidationResult,
+        pub validation_result: Py<ValidationResult>,
         pub validated_data: Option<String>,
     }
 
     #[pyfunction]
     #[pyo3(signature = (data_as_json, schema_name, configuration=None))]
     pub(crate) fn validate_json(
+        py: Python<'_>,
         data_as_json: &str,
-        schema_name: &str,
+        schema_name: SchemaName,
         configuration: Option<Configuration>,
     ) -> Result<ValidationResult, ValidationPyError> {
         let config = configuration.map(Into::into);
@@ -215,79 +275,82 @@ pub(crate) mod _validation {
             return Err(ValidationPyError::from(err));
         }
         Ok(ValidationResult::from_validation_result(
+            py,
             output.document.result,
+            schema_name,
         )?)
     }
 
     #[pyfunction]
     #[pyo3(signature = (data_as_json, schema_name, configuration=None))]
     pub(crate) fn get_validated_data(
-        py: pyo3::Python<'_>,
+        py: Python<'_>,
         data_as_json: &str,
-        schema_name: &str,
+        schema_name: SchemaName,
         configuration: Option<Configuration>,
     ) -> Result<ValidatedDataResult, ValidationPyError> {
         debug!("python_bindings::get_validated_data Begin");
-        let result: Result<ValidatedDataResult, ValidationPyError> =
-            py.detach(|| -> Result<ValidatedDataResult, ValidationPyError> {
-                let mut config: ::validation::Configuration =
-                    configuration.map(Into::into).unwrap_or_default();
-                config.return_coerced_data = true;
-                let output =
-                    get_store()?.validate_json(data_as_json, schema_name, Some(&config))?;
-                if let Some(err) = first_input_diagnostic_as_pyerr(output.input_diagnostics.first())
-                {
-                    return Err(ValidationPyError::from(err));
-                }
-                debug!("python_bindings::get_validated_data Validation Done");
-                let validated_data = if output.document.result.errors.is_empty() {
-                    output
-                        .document
-                        .coerced
-                        .map(|coerced| {
-                            serde_json::to_string(&coerced)
-                                .map_err(|err| ValidationPyError::InvalidCoercedDataJson(err))
-                        })
-                        .transpose()?
-                } else {
-                    None
-                };
-                Ok(ValidatedDataResult {
-                    validation_result: ValidationResult::from_validation_result(
-                        output.document.result,
-                    )?,
-                    validated_data,
-                })
-            });
+        let result: Result<_, ValidationPyError> = py.detach(|| {
+            let mut config: ::validation::Configuration =
+                configuration.map(Into::into).unwrap_or_default();
+            config.return_coerced_data = true;
+            let output = get_store()?.validate_json(data_as_json, schema_name, Some(&config))?;
+            if let Some(err) = first_input_diagnostic_as_pyerr(output.input_diagnostics.first()) {
+                return Err(err.into());
+            }
+            debug!("python_bindings::get_validated_data Validation Done");
+            let validated_data = if output.document.result.errors.is_empty() {
+                output
+                    .document
+                    .coerced
+                    .map(|coerced| {
+                        serde_json::to_string(&coerced)
+                            .map_err(|err| ValidationPyError::InvalidCoercedDataJson(err))
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
+            Ok((output.document.result, validated_data))
+        });
+        let (validation_result, validated_data) = result?;
         debug!("python_bindings::get_validated_data End");
-        result
+        Ok(ValidatedDataResult {
+            validation_result: Py::new(
+                py,
+                ValidationResult::from_validation_result(py, validation_result, schema_name)?,
+            )?,
+            validated_data,
+        })
     }
 
     #[pyfunction]
     #[pyo3(signature = (data_as_json, schema_as_json, configuration=None))]
     pub(crate) fn validate_json_with_adhoc_schema(
+        py: Python<'_>,
         data_as_json: &str,
         schema_as_json: &str,
         configuration: Option<Configuration>,
     ) -> Result<ValidationResult, ValidationPyError> {
-        let schema: SourceSchema = serde_json::from_str(schema_as_json).map_err(|err| {
-            ValidationPyError::InvalidAdhocSchema(format!("Invalid JSON in adhoc schema: {err}"))
-        })?;
-        let data: serde_json::Value = serde_json::from_str(data_as_json)
-            .map_err(|err| ValidationPyError::InvalidJsonData(err.to_string()))?;
+        let raw_store =
+            StoreSource::from_schema_json(ADHOC_SCHEMA_NAME, schema_as_json).map_err(|err| {
+                ValidationPyError::InvalidAdhocSchema(format!(
+                    "Invalid JSON in adhoc schema: {err}"
+                ))
+            })?;
+        let data: serde_json::Value =
+            serde_json::from_str(data_as_json).map_err(invalid_json_in_data_err)?;
 
-        let raw_store: StoreSource = serde_json::from_value(serde_json::json!({
-            ADHOC_SCHEMA_NAME: schema
-        }))
-        .map_err(|err| {
-            ValidationPyError::InvalidAdhocSchema(format!("Invalid adhoc schema: {err}"))
-        })?;
         let archive = Store::compile_schema(&raw_store, ADHOC_SCHEMA_NAME).map_err(|err| {
             ValidationPyError::InvalidAdhocSchema(format!("Invalid adhoc schema: {err}"))
         })?;
         let config: Option<::validation::Configuration> = configuration.map(Into::into);
         let output = archive.validate_value(&data, ADHOC_SCHEMA_NAME, config.as_ref())?;
 
-        Ok(ValidationResult::from_validation_result(output.result)?)
+        Ok(ValidationResult::from_validation_result(
+            py,
+            output.result,
+            ADHOC_SCHEMA_NAME,
+        )?)
     }
 }

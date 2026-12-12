@@ -45,7 +45,7 @@ where
     fn to_yaml_file(&self, path: &PathBuf) -> Result<(), DumpError> {
         let file = File::create(path)?;
         let writer = BufWriter::new(file);
-        Ok(serde_yaml::to_writer(writer, self)?)
+        Ok(yaml_parser::serde::to_writer(writer, &self)?)
     }
     #[cfg(feature = "xz2")]
     fn to_xz2_file(&self, path: &PathBuf) -> Result<(), DumpError> {
@@ -73,7 +73,7 @@ where
 pub enum DumpError {
     JsonError(serde_json::Error),
     #[cfg(feature = "yaml")]
-    YamlError(serde_yaml::Error),
+    YamlError(yaml_parser::serde::SerError),
     #[cfg(feature = "dump_load_files")]
     IoError(std::io::Error),
     #[cfg(feature = "dump_load_files")]
@@ -81,48 +81,47 @@ pub enum DumpError {
     InvalidExtension {},
 }
 
-// These tests are also called from the load tests.
 #[cfg(all(test, feature = "dump_load_files"))]
-pub(crate) mod tests {
+mod tests {
     use super::Dump as _;
     use crate::utils::test_utils::get_test_dict_schema;
     use crate::utils::test_utils::get_test_store;
     use crate::utils::test_utils::get_tmp_file;
 
     #[test]
-    pub(crate) fn dump_yaml() {
+    fn dump_yaml() {
         let file_path = get_tmp_file("test_dump.yml");
         let schema = get_test_dict_schema();
         let result = schema.to_file(Some(&file_path));
-        assert!(result.is_ok());
+        assert!(result.is_ok(), "{file_path:?}: {result:?}");
     }
     #[test]
-    pub(crate) fn dump_json() {
+    fn dump_json() {
         let file_path = get_tmp_file("test_dump.json");
         let schema = get_test_dict_schema();
         let result = schema.to_file(Some(&file_path));
-        assert!(result.is_ok());
+        assert!(result.is_ok(), "{file_path:?}: {result:?}");
     }
     #[cfg(feature = "xz2")]
     #[test]
-    pub(crate) fn dump_xz2() {
+    fn dump_xz2() {
         let file_path = get_tmp_file("test_dump.xz2");
         let schema = get_test_dict_schema();
         let result = schema.to_file(Some(&file_path));
-        assert!(result.is_ok());
+        assert!(result.is_ok(), "{file_path:?}: {result:?}");
     }
     #[test]
-    pub(crate) fn dump_gz() {
+    fn dump_gz() {
         let file_path = get_tmp_file("test_dump.gz");
         let schema = get_test_dict_schema();
         let result = schema.to_file(Some(&file_path));
-        assert!(result.is_ok());
+        assert!(result.is_ok(), "{file_path:?}: {result:?}");
     }
     #[test]
-    pub(crate) fn dump_store_yaml() {
+    fn dump_store_yaml() {
         let file_path = get_tmp_file("test_dump_store.yml");
         let store = get_test_store();
         let result = store.to_file(Some(&file_path));
-        assert!(result.is_ok());
+        assert!(result.is_ok(), "{file_path:?}: {result:?}");
     }
 }

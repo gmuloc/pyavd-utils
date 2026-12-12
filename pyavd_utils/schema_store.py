@@ -8,7 +8,10 @@ from __future__ import annotations
 # The native Rust module is not built in CI, so this suppression is required there.
 from ._bindings import _schema_store  # pyright: ignore[reportMissingModuleSource]
 
-get_list_primary_key = _schema_store.get_list_primary_key
+SchemaName = _schema_store.SchemaName
+ResolvedRootKeys = _schema_store.ResolvedRootKeys
+SchemaInfo = _schema_store.SchemaInfo
+get_schema_info = _schema_store.get_schema_info
 init_store_from_file = _schema_store.init_store_from_file
 
 ValidationError = _schema_store.ValidationError
@@ -20,6 +23,9 @@ ValidationStoreLoadError = _schema_store.ValidationStoreLoadError
 ValidationStoreLoadIoError = _schema_store.ValidationStoreLoadIoError
 
 __all__ = [
+    "ResolvedRootKeys",
+    "SchemaInfo",
+    "SchemaName",
     "ValidationError",
     "ValidationInvalidSchemaNameError",
     "ValidationSchemaPathError",
@@ -27,6 +33,6 @@ __all__ = [
     "ValidationStoreLoadError",
     "ValidationStoreLoadIoError",
     "ValidationStoreNotInitializedError",
-    "get_list_primary_key",
+    "get_schema_info",
     "init_store_from_file",
 ]

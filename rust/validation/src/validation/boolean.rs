@@ -10,6 +10,7 @@ use crate::feedback::Type;
 use crate::validatable::ValidatableValue;
 
 pub(crate) fn validate_node<V: ValidatableValue>(
+    schema: avdschema::BoolView<'_>,
     value: &V,
     ctx: &mut Context,
     state: &mut ValidationState,
@@ -18,7 +19,7 @@ pub(crate) fn validate_node<V: ValidatableValue>(
         // Boolean schemas have no constraints to validate beyond type checking.
         NodeValidation::Valid(boolean)
     } else {
-        invalid_type(value, ctx, state, Type::Bool)
+        invalid_type(value, schema.common().required(), ctx, state, Type::Bool)
     }
 }
 
@@ -48,10 +49,11 @@ mod tests {
         let input = serde_json::json!([]);
         let mut ctx = Context::new(None);
         let _ = schema.validate(&input, &mut ctx);
-        assert!(ctx.result.infos.is_empty());
+        assert_eq!(ctx.result.infos.as_slice(), []);
         assert_eq!(
             ctx.result.errors,
             vec![Feedback {
+                source: None,
                 path: vec![].into(),
                 span: None,
                 issue: Violation::InvalidType {

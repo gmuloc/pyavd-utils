@@ -73,7 +73,7 @@ pub(crate) fn get_test_store() -> StoreSource {
                     }
                 },
                 "dynamic_keys": {
-                    "dynamic.key": {
+                    "node_type_keys.key": {
                         "type": "int",
                         "max": 10,
                     },
@@ -231,8 +231,6 @@ pub(crate) fn get_test_dict_schema() -> SourceSchema {
             "default": {"bool_key": false},
             "allow_other_keys": false,
             "relaxed_validation": true,
-            "$id": "foo",
-            "$schema": "myschema",
             "keys": {
                 "bool_key": {"type": "bool"},
                 "int_key": {"type": "int"},
@@ -245,8 +243,6 @@ pub(crate) fn get_test_dict_schema() -> SourceSchema {
                     "default":[{"inner": "dyn_key1_int"}]
                 }
             },
-            "dynamic_keys": {"outer.inner": {"type": "int"}},
-            "$defs": {"def_schema": {"type": "str"}},
             "deprecation": {
                 "warning": true,
                 "new_key": "new_bool",
@@ -298,7 +294,7 @@ static AVD_STORE: OnceLock<StoreSource> = OnceLock::new();
 #[cfg(feature = "dump_load_files")]
 fn init_avd_store() -> StoreSource {
     use crate::Load as _;
-    StoreSource::from_file(Some(test_schema_store::get_store_gz_path())).unwrap()
+    StoreSource::from_file(Some(test_schema_store::get_store_path())).unwrap()
 }
 
 #[cfg(feature = "dump_load_files")]

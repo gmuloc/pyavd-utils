@@ -22,6 +22,11 @@ pub(crate) fn get_store() -> Result<&'static Store, SchemaStorePyError> {
 /// Shared schema store helpers.
 #[pyo3::pymodule]
 pub(crate) mod _schema_store {
+    #[pymodule_export]
+    use avdschema::SchemaName;
+    use pyo3::PyRef;
+    use pyo3::pyclass;
+
     use super::PathBuf;
     use super::STORE;
     use super::Store;
@@ -40,6 +45,24 @@ pub(crate) mod _schema_store {
         ValidationStoreLoadIoError,
         ValidationStoreNotInitializedError,
     };
+
+    /// Minimal metadata for a resolved schema node.
+    #[pyclass(frozen, get_all)]
+    pub(crate) struct SchemaInfo {
+        pub schema_type: &'static str,
+        pub primary_key: Option<String>,
+    }
+
+    /// Dynamic root keys resolved by validation, for use with `get_schema_info`.
+    #[pyclass(frozen, module = "pyavd_utils.schema_store")]
+    #[derive(Debug, derive_more::From)]
+    pub(crate) struct ResolvedRootKeys(avdschema::ResolvedRootKeys);
+
+    impl ResolvedRootKeys {
+        pub(crate) fn as_map(&self) -> &avdschema::ResolvedRootKeys {
+            &self.0
+        }
+    }
 
     #[pyfunction]
     /// Validate and memory-map the process-wide compiled schema store.
@@ -60,22 +83,34 @@ pub(crate) mod _schema_store {
     }
 
     #[pyfunction]
-    /// Return the primary key for a list schema at the given data path.
+    /// Return minimal schema metadata at the given data path.
     ///
-    /// Dynamic keys in the AVD design schema are not supported today; only
-    /// static schema paths can be inspected.
-    pub(crate) fn get_list_primary_key(
-        schema_name: &str,
+    /// Pass a validation result's `resolved_root_keys` to resolve its dynamic root keys.
+    /// Static keys always take precedence. Supported schemas are `EosConfig` and `AvdDesign`.
+    /// Without `resolved_root_keys`, lookup uses schema defaults, except those for
+    /// `node_type_keys`, `connected_endpoints_keys`, and `network_services_keys`.
+    #[pyo3(signature = (schema_name, data_path, resolved_root_keys=None))]
+    pub(crate) fn get_schema_info(
+        schema_name: SchemaName,
         data_path: Vec<String>,
-    ) -> Result<Option<String>, SchemaStorePyError> {
-        if !matches!(schema_name, "eos_config" | "avd_design") {
-            return Err(SchemaStorePyError::InvalidSchemaName(
-                schema_name.to_owned(),
-            ));
+        resolved_root_keys: Option<PyRef<'_, ResolvedRootKeys>>,
+    ) -> Result<Option<SchemaInfo>, SchemaStorePyError> {
+        if !matches!(schema_name, SchemaName::EosConfig | SchemaName::AvdDesign) {
+            return Err(SchemaStorePyError::InvalidSchemaName(schema_name));
         }
-        get_store()?
-            .get_list_primary_key(schema_name, &data_path)
-            .map(|primary_key| primary_key.map(ToOwned::to_owned))
+        let store = get_store()?;
+        store
+            .get_schema_info(
+                schema_name,
+                &data_path,
+                resolved_root_keys.as_deref().map(ResolvedRootKeys::as_map),
+            )
+            .map(|info| {
+                info.map(|info| SchemaInfo {
+                    schema_type: info.schema_type,
+                    primary_key: info.primary_key.map(ToOwned::to_owned),
+                })
+            })
             .map_err(Into::into)
     }
 }

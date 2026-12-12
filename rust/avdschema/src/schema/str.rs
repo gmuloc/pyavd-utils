@@ -19,6 +19,11 @@ use super::base::valid_values::ValidValues;
 
 /// Enum for string formats allowed by the [`SourceStr`] schema.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "metaschema", derive(schemars::JsonSchema))]
+#[cfg_attr(
+    feature = "metaschema",
+    schemars(description = "Format used to validate a string.")
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Format {
     Cidr,
@@ -36,22 +41,29 @@ pub enum Format {
 /// AVD Schema for string data.
 #[skip_serializing_none]
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "metaschema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SourceStr {
     /// Convert string value to lower case before performing validation
+    /// Default is false.
     pub convert_to_lower_case: Option<bool>,
     pub format: Option<Format>,
     pub max_length: Option<u64>,
     pub min_length: Option<u64>,
     /// An AVD regular expression which will be matched against the complete variable value.
-    /// Perl shorthand classes, wildcards, and explicit character classes operate on Unicode
-    /// strings. Unicode property and script tables beyond those needed by the Perl classes are
-    /// not supported.
-    /// Remember to use double escapes
+    /// The supported dialect includes Unicode-aware Perl shorthand classes (`\d`, `\s`, and
+    /// `\w`, including their uppercase complements) and word boundaries, Unicode-safe wildcards
+    /// and explicit character classes, lookarounds, and variable-length lookbehinds.
+    /// Broader Unicode properties and scripts such as `\p{Greek}` are not supported.
+    /// Remember to double backslashes when using a YAML double-quoted string or a JSON string.
     pub pattern: Option<Pattern>,
     #[serde(flatten)]
     pub base: Base<String>,
     #[serde(flatten)]
+    #[cfg_attr(
+        feature = "metaschema",
+        schemars(with = "super::base::convert_types::StrConvertTypes")
+    )]
     pub convert_types: ConvertTypes,
     #[serde(flatten)]
     pub valid_values: ValidValues<String>,
@@ -70,6 +82,8 @@ impl<'x> TryFrom<&'x SourceSchema> for &'x SourceStr {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, derive_more::Display)]
+#[cfg_attr(feature = "metaschema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "metaschema", schemars(extend("format" = "regex")))]
 #[display("{pattern}")]
 #[serde(transparent)]
 pub struct Pattern {
@@ -87,18 +101,21 @@ impl Pattern {
     }
     pub fn get_compiled_pattern(&self) -> Result<&Regex, &Error> {
         self.compiled_pattern
-            .get_or_init(|| {
-                let anchored_pattern = format!("^(?:{})$", self.pattern);
-                RegexBuilder::new(&anchored_pattern)
-                    // Unicode mode keeps `.`, negated classes, and Perl shorthand complements
-                    // valid for Rust UTF-8 strings. Only the Unicode Perl tables are enabled in
-                    // Cargo, so broad properties and scripts remain unavailable.
-                    .unicode_mode(true)
-                    .build()
-            })
+            .get_or_init(|| compile_pattern(&self.pattern))
             .as_ref()
     }
 }
+/// Compile an AVD schema pattern using the runtime regex dialect and full-value anchoring.
+///
+/// Unicode mode and the enabled Unicode Perl tables support shorthand classes such as `\d`,
+/// `\s`, and `\w`; broad Unicode properties and scripts are not enabled.
+/// This only compiles the pattern and does not attempt a match.
+pub fn compile_pattern(pattern: &str) -> Result<Regex, Error> {
+    RegexBuilder::new(&format!("^(?:{pattern})$"))
+        .unicode_mode(true)
+        .build()
+}
+
 impl PartialEq for Pattern {
     fn eq(&self, other: &Self) -> bool {
         self.pattern == other.pattern

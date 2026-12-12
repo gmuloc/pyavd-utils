@@ -11,7 +11,7 @@ pub(crate) enum SchemaStorePyError {
     NotInitialized,
     AlreadyInitialized,
     Store(avdschema::StoreError),
-    InvalidSchemaName(String),
+    InvalidSchemaName(avdschema::SchemaName),
     SchemaPath(avdschema::SchemaPathError),
 }
 
@@ -54,11 +54,13 @@ impl From<SchemaStorePyError> for PyErr {
             },
             SchemaStorePyError::InvalidSchemaName(name) => {
                 exceptions::ValidationInvalidSchemaNameError::new_err(format!(
-                    "Schema name '{name}' is not supported."
+                    "Schema name '{name}' is not supported by get_schema_info. Supported schemas are SchemaName.EosConfig and SchemaName.AvdDesign."
                 ))
             }
             SchemaStorePyError::SchemaPath(error) => {
-                exceptions::ValidationSchemaPathError::new_err(error.to_string())
+                exceptions::ValidationSchemaPathError::new_err(format!(
+                    "Error while resolving schema path: {error}"
+                ))
             }
         }
     }

@@ -4,7 +4,7 @@
 # Including docstrings since that is why we want this.
 # ruff: noqa: PYI021
 from pathlib import Path
-from typing import Literal
+from typing import ClassVar, Literal, final
 
 class ValidationError(Exception): ...
 class ValidationInvalidSchemaNameError(ValidationError): ...
@@ -14,17 +14,53 @@ class ValidationStoreAlreadyInitializedError(ValidationError): ...
 class ValidationStoreLoadError(ValidationError): ...
 class ValidationStoreLoadIoError(ValidationStoreLoadError): ...
 
-def get_list_primary_key(schema_name: Literal["eos_config", "avd_design"], data_path: list[str]) -> str | None:
-    """
-    Return the primary key for a list schema at the given data path.
+@final
+class SchemaName:
+    """Supported AVD schema identities."""
 
-    Limitation:
-        Dynamic keys in the AVD design schema are not supported today; only static schema paths
-        can be inspected. The supported schema names are "eos_config" and "avd_design".
+    AvdDesign: ClassVar[SchemaName]
+    CvDeploy: ClassVar[SchemaName]
+    EosConfig: ClassVar[SchemaName]
+    EosDesignsFactsProtocol: ClassVar[SchemaName]
+
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+    def __int__(self) -> int: ...
+
+@final
+class ResolvedRootKeys:
+    """Dynamic root keys resolved by validation, for use with `get_schema_info`."""
+
+class SchemaInfo:
+    """Minimal metadata for a resolved schema node."""
+
+    @property
+    def schema_type(self) -> Literal["bool", "int", "str", "list", "dict"]:
+        """Type of the resolved schema node."""
+
+    @property
+    def primary_key(self) -> str | None:
+        """Primary key for a list schema, if configured; `None` for other types."""
+
+def get_schema_info(
+    schema_name: SchemaName,
+    data_path: list[str],
+    resolved_root_keys: ResolvedRootKeys | None = None,
+) -> SchemaInfo | None:
+    """
+    Return minimal metadata for the schema at the given data path, or `None` if unresolved.
+
+    Pass a validation result's `resolved_root_keys` to resolve its dynamic root keys.
+    Static keys always take precedence.
 
     Args:
-        schema_name: The name of the schema to inspect.
-        data_path: Path to the data model list.
+        schema_name: `SchemaName.EosConfig` or `SchemaName.AvdDesign`.
+        data_path: Path to the data model node. Numeric strings traverse list items;
+            an empty path returns metadata for the root dictionary.
+        resolved_root_keys: Dynamic keys resolved by validation against the same schema.
+            When supplied, only these dynamic keys can resolve. When omitted, lookup uses
+            schema defaults, except those for `node_type_keys`, `connected_endpoints_keys`,
+            and `network_services_keys`.
 
     Raises:
         ValidationStoreNotInitializedError: If the shared schema store has not been initialized.

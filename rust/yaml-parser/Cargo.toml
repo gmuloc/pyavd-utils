@@ -5,21 +5,25 @@ edition = "2024"
 license.workspace = true
 description = "A YAML 1.2 parser with error recovery, span tracking, and multiple error collection"
 readme = "README.md"
+rust-version.workspace = true
 
 [dependencies]
-avdschema = { path = "../avdschema", default-features = false, optional = true }
-derive_more = { workspace = true, features = ["display"] }
+schema-data = { path = "../schema-data", optional = true }
+derive_more = { workspace = true, features = ["display", "deref", "from", "into"] }
 serde = { workspace = true, optional = true }
+self_cell = { workspace = true }
+zmij = { workspace = true }
 
 [dev-dependencies]
-criterion = "=0.8.2" # Used for benchmarking
-saphyr = "=0.1.0"   # Used for benchmarking
-serde_yaml = { workspace = true } # Used for serde benchmarking
+avdschema = { path = "../avdschema" }
+criterion = { workspace = true } # Used for benchmarking
+saphyr = "=0.4.1"   # Used for benchmarking
+yaml_serde = { workspace = true } # Reference backend for compatibility tests and benchmarks
 
 [features]
 default = []
-avdschema = ["avdschema-core", "avdschema/default"]
-avdschema-core = ["dep:avdschema"]
+# Optional storage-neutral data views for schema navigation and validation.
+schema-data = ["dep:schema-data"]
 serde = ["dep:serde"]
 
 [[bench]]

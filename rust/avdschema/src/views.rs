@@ -7,6 +7,7 @@
 use fancy_regex::Regex;
 
 use crate::Store;
+use crate::compiled::ArchivedAvdDesignRoot;
 use crate::compiled::ArchivedBoolSchema;
 use crate::compiled::ArchivedCompiledDeprecation;
 use crate::compiled::ArchivedCompiledDocumentationOptions;
@@ -51,11 +52,16 @@ impl<'a> SchemaCursor<'a> {
                 cursor: self,
                 schema: table_get(&self.store.archived().lists, index),
             }),
-            SchemaId::Dict(index) => SchemaView::Dict(DictView {
-                cursor: self,
-                schema: table_get(&self.store.archived().dicts, index),
-            }),
+            SchemaId::Dict(index) => SchemaView::Dict(dict_view(self.store, index)),
         }
+    }
+}
+
+/// Borrow a dictionary by its verified table index.
+pub(crate) fn dict_view(store: &Store, index: u32) -> DictView<'_> {
+    DictView {
+        store,
+        schema: table_get(&store.archived().dicts, index),
     }
 }
 
@@ -72,6 +78,8 @@ pub enum SchemaView<'a> {
     List(ListView<'a>),
     /// Dictionary schema.
     Dict(DictView<'a>),
+    /// AVD Design root with dynamic keys.
+    AvdDesignRoot(AvdDesignRootView<'a>),
 }
 
 impl<'a> SchemaView<'a> {
@@ -83,6 +91,7 @@ impl<'a> SchemaView<'a> {
             Self::Str(view) => view.common(),
             Self::List(view) => view.common(),
             Self::Dict(view) => view.common(),
+            Self::AvdDesignRoot(view) => view.dict().common(),
         }
     }
 
@@ -504,7 +513,7 @@ impl<'a> ListView<'a> {
 /// Borrowed view of a dictionary schema.
 #[derive(Clone, Copy, Debug)]
 pub struct DictView<'a> {
-    cursor: SchemaCursor<'a>,
+    store: &'a Store,
     schema: &'a ArchivedDictSchema,
 }
 
@@ -517,17 +526,7 @@ impl<'a> DictView<'a> {
     pub fn key(self, key: &str) -> Option<SchemaView<'a>> {
         self.schema.keys.get(key).map(|id| {
             SchemaCursor {
-                store: self.cursor.store,
-                id: native_schema_id(*id),
-            }
-            .view()
-        })
-    }
-    /// Return the schema associated with a dynamic-key source path.
-    pub fn dynamic_key(self, path: &str) -> Option<SchemaView<'a>> {
-        self.schema.dynamic_keys.get(path).map(|id| {
-            SchemaCursor {
-                store: self.cursor.store,
+                store: self.store,
                 id: native_schema_id(*id),
             }
             .view()
@@ -537,32 +536,14 @@ impl<'a> DictView<'a> {
     pub fn keys(self) -> impl Iterator<Item = (&'a str, SchemaView<'a>)> + 'a {
         self.schema.keys.iter().map(|(key, id)| {
             let view = SchemaCursor {
-                store: self.cursor.store,
+                store: self.store,
                 id: native_schema_id(*id),
             }
             .view();
             (key.as_ref(), view)
         })
     }
-    /// Iterate over dynamic-key source paths in schema order.
-    pub fn dynamic_keys(self) -> impl Iterator<Item = (&'a str, SchemaView<'a>)> + 'a {
-        self.schema.dynamic_keys.iter().map(|(key, id)| {
-            let view = SchemaCursor {
-                store: self.cursor.store,
-                id: native_schema_id(*id),
-            }
-            .view();
-            (key.as_ref(), view)
-        })
-    }
-    /// Iterate over default concrete keys for a dynamic-key source path.
-    pub fn default_dynamic_keys(self, path: &str) -> Option<impl Iterator<Item = &'a str> + 'a> {
-        self.schema
-            .default_dynamic_keys
-            .get(path)
-            .map(|values| values.iter().map(AsRef::as_ref))
-    }
-    /// Return whether keys without a matching static or dynamic schema are permitted.
+    /// Return whether undeclared keys are permitted.
     pub fn allow_other_keys(self) -> bool {
         self.schema.allow_other_keys
     }
@@ -570,9 +551,70 @@ impl<'a> DictView<'a> {
     pub fn begin_relaxed_validation(self) -> bool {
         self.schema.begin_relaxed_validation
     }
-    /// Return whether the dictionary declares any static or dynamic keys.
+    /// Return whether the dictionary declares any keys.
     pub fn has_schema_keys(self) -> bool {
-        !self.schema.keys.is_empty() || !self.schema.dynamic_keys.is_empty()
+        !self.schema.keys.is_empty()
+    }
+}
+
+/// Borrowed view of the AVD Design root.
+#[derive(Clone, Copy, Debug)]
+pub struct AvdDesignRootView<'a> {
+    schema: &'a ArchivedAvdDesignRoot,
+    dict: DictView<'a>,
+}
+
+impl<'a> AvdDesignRootView<'a> {
+    pub(crate) fn store(self) -> &'a Store {
+        self.dict.store
+    }
+
+    /// Borrow the root and its static dictionary schema.
+    pub(crate) fn new(store: &'a Store, schema: &'a ArchivedAvdDesignRoot) -> Self {
+        Self {
+            schema,
+            dict: dict_view(store, schema.schema.to_native()),
+        }
+    }
+
+    /// Return the root's static dictionary schema.
+    pub fn dict(self) -> DictView<'a> {
+        self.dict
+    }
+
+    /// Return the identifier and schema associated with a dynamic-key source.
+    pub fn dynamic_key(
+        self,
+        source: crate::DynamicKeySource,
+    ) -> Option<(ArchivedSchemaId, SchemaView<'a>)> {
+        self.schema
+            .dynamic_keys
+            .get(&source)
+            .map(|id| (*id, schema_view(self.dict.store, *id)))
+    }
+    /// Iterate over dynamic-key sources, identifiers, and schemas in schema order.
+    pub fn dynamic_keys(
+        self,
+    ) -> impl Iterator<Item = (crate::DynamicKeySource, ArchivedSchemaId, SchemaView<'a>)> + 'a
+    {
+        self.schema
+            .dynamic_keys
+            .iter()
+            .map(|(source, id)| (*source, *id, schema_view(self.dict.store, *id)))
+    }
+    /// Iterate over default concrete keys for a dynamic-key source.
+    pub fn default_dynamic_keys(
+        self,
+        source: crate::DynamicKeySource,
+    ) -> Option<impl Iterator<Item = &'a str> + 'a> {
+        self.schema
+            .default_dynamic_keys
+            .get(&source)
+            .map(|values| values.iter().map(AsRef::as_ref))
+    }
+    /// Return whether the root declares static or dynamic keys.
+    pub fn has_schema_keys(self) -> bool {
+        self.dict().has_schema_keys() || !self.schema.dynamic_keys.is_empty()
     }
 }
 
@@ -611,39 +653,64 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    #[test]
+    fn archived_schema_ids_resolve_every_type() {
+        let store = Store::from_json(r#"{"cv_deploy":{"type":"dict","keys":{"bool":{"type":"bool"},"int":{"type":"int"},"str":{"type":"str"},"list":{"type":"list"},"dict":{"type":"dict"}}}}"#).unwrap();
+        let Some(SchemaView::Dict(root)) = store.get(crate::SchemaName::CvDeploy) else {
+            panic!("dictionary root")
+        };
+        for (key, id) in root.schema.keys.iter() {
+            let key: &str = key.as_ref();
+            assert!(matches!(
+                (key, schema_view(&store, *id)),
+                ("bool", SchemaView::Bool(_))
+                    | ("int", SchemaView::Int(_))
+                    | ("str", SchemaView::Str(_))
+                    | ("list", SchemaView::List(_))
+                    | ("dict", SchemaView::Dict(_))
+            ));
+        }
+    }
+
     fn metadata_store() -> Store {
         Store::from_json(
             &json!({
-                "base_str": {
-                    "type": "str",
-                    "default": "base",
-                    "description": "base description",
-                    "required": true,
-                    "min_length": 2,
-                    "max_length": 20,
-                    "pattern": "[a-z]+",
-                    "format": "mac",
-                    "valid_values": ["base", "local"],
-                    "dynamic_valid_values": ["choices.names"],
-                    "convert_types": ["int"],
-                    "documentation_options": {"table": "base table"},
-                    "deprecation": {
-                        "warning": true,
-                        "new_key": "replacement",
-                        "allow_with_new_key": true,
-                        "removed": false,
-                        "remove_in_version": "6.0.0",
-                        "remove_after_date": "2030-01-01",
-                        "url": "https://example.test",
-                        "upgrade_handler": "rename"
+                "cv_deploy": {
+                    "type": "dict",
+                    "$defs": {
+                        "value": {
+                            "type": "str",
+                            "default": "base",
+                            "description": "base description",
+                            "required": true,
+                            "min_length": 2,
+                            "max_length": 20,
+                            "pattern": "[a-z]+",
+                            "format": "mac",
+                            "valid_values": ["base", "local"],
+                            "dynamic_valid_values": ["choices.names"],
+                            "convert_types": ["int"],
+                            "documentation_options": {"table": "base table"},
+                            "deprecation": {
+                                "warning": true,
+                                "new_key": "replacement",
+                                "allow_with_new_key": true,
+                                "removed": false,
+                                "remove_in_version": "6.0.0",
+                                "remove_after_date": "2030-01-01",
+                                "url": "https://example.test",
+                                "upgrade_handler": "rename"
+                            }
+                        }
                     }
                 },
-                "base_dict": {
+                "eos_designs_facts_protocol": {
                     "type": "dict",
                     "allow_other_keys": true,
                     "keys": {"inherited": {"type": "bool"}}
                 },
-                "test": {
+                "eos_config": {"type": "dict"},
+                "avd_design": {
                     "type": "dict",
                     "default": {
                         "enabled": true,
@@ -657,7 +724,7 @@ mod tests {
                     "keys": {
                         "name": {
                             "type": "str",
-                            "$ref": "base_str#",
+                            "$ref": "cv_deploy#/$defs/value",
                             "default": "local",
                             "display_name": "Name"
                         },
@@ -680,12 +747,12 @@ mod tests {
                         },
                         "relaxed": {
                             "type": "dict",
-                            "$ref": "base_dict#",
+                            "$ref": "eos_designs_facts_protocol#",
                             "relaxed_validation": true,
                             "keys": {"local": {"type": "bool"}}
                         }
                     },
-                    "dynamic_keys": {"names": {"type": "bool"}}
+                    "dynamic_keys": {"node_type_keys.key": {"type": "bool"}}
                 }
             })
             .to_string(),
@@ -718,17 +785,25 @@ mod tests {
     fn compiled_patterns_preserve_full_match_and_ascii_contract() {
         let store = Store::from_json(
             &json!({
-                "alternation": {"type": "str", "pattern": "foo|bar"},
-                "perl_classes": {"type": "str", "pattern": r"\d+\s+\d+"},
-                "lookahead": {"type": "str", "pattern": "(?=[a-z])(?=.*[0-9])[a-z0-9]+"},
-                "variable_lookbehind": {"type": "str", "pattern": "(?<=a+)b"},
-                "unicode_property": {"type": "str", "pattern": r"\p{Greek}+"}
+                "cv_deploy": {
+                    "type": "dict",
+                    "keys": {
+                        "alternation": {"type": "str", "pattern": "foo|bar"},
+                        "perl_classes": {"type": "str", "pattern": r"\d+\s+\d+"},
+                        "lookahead": {"type": "str", "pattern": "(?=[a-z])(?=.*[0-9])[a-z0-9]+"},
+                        "variable_lookbehind": {"type": "str", "pattern": "(?<=a+)b"},
+                        "unicode_property": {"type": "str", "pattern": r"\p{Greek}+"}
+                    }
+                }
             })
             .to_string(),
         )
         .expect("pattern schemas should compile");
 
-        let Some(SchemaView::Str(alternation)) = store.get("alternation") else {
+        let Some(SchemaView::Dict(patterns)) = store.get(crate::SchemaName::CvDeploy) else {
+            panic!("patterns root should compile as a dictionary")
+        };
+        let Some(SchemaView::Str(alternation)) = patterns.key("alternation") else {
             panic!("alternation schema should compile as a string")
         };
         let alternation = alternation.compiled_pattern().unwrap().unwrap();
@@ -737,13 +812,13 @@ mod tests {
         assert!(!alternation.is_match("foobar").unwrap());
 
         for name in ["perl_classes", "lookahead", "variable_lookbehind"] {
-            let Some(SchemaView::Str(schema)) = store.get(name) else {
+            let Some(SchemaView::Str(schema)) = patterns.key(name) else {
                 panic!("{name} schema should compile as a string")
             };
             assert!(schema.compiled_pattern().unwrap().is_ok());
         }
 
-        let Some(SchemaView::Str(unicode_property)) = store.get("unicode_property") else {
+        let Some(SchemaView::Str(unicode_property)) = patterns.key("unicode_property") else {
             panic!("unicode_property schema should compile as a string")
         };
         assert!(unicode_property.compiled_pattern().unwrap().is_err());
@@ -752,7 +827,9 @@ mod tests {
     #[test]
     fn views_expose_effective_metadata() {
         let store = metadata_store();
-        let root_view = store.get("test").expect("test root should exist");
+        let root_view = store
+            .get(crate::SchemaName::AvdDesign)
+            .expect("test root should exist");
         assert_eq!(root_view.display_name(), Some("Test schema"));
         assert_eq!(root_view.description(), None);
         assert!(!root_view.required());
@@ -764,9 +841,10 @@ mod tests {
                 .and_then(DocumentationOptionsView::table),
             Some("root")
         );
-        let SchemaView::Dict(root) = root_view else {
+        let SchemaView::AvdDesignRoot(avd_root) = root_view else {
             panic!("test root should be a dict")
         };
+        let root = avd_root.dict();
         assert_eq!(root.common().display_name(), Some("Test schema"));
         let docs = root
             .common()
@@ -872,8 +950,9 @@ mod tests {
             })
             .collect::<serde_json::Map<_, _>>();
         let store =
-            Store::from_json(&json!({"test": {"type": "dict", "keys": keys}}).to_string()).unwrap();
-        let Some(SchemaView::Dict(root)) = store.get("test") else {
+            Store::from_json(&json!({"cv_deploy": {"type": "dict", "keys": keys}}).to_string())
+                .unwrap();
+        let Some(SchemaView::Dict(root)) = store.get(crate::SchemaName::CvDeploy) else {
             panic!("test root should be a dict")
         };
 

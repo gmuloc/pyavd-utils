@@ -3,7 +3,8 @@
 # that can be found in the LICENSE file.
 # Including docstrings since that is why we want this. Also allowing bad name style to match pyo3 output.
 # ruff: noqa: PYI021
-from typing import Literal
+from pyavd_utils.schema_store import ResolvedRootKeys as _ResolvedRootKeys
+from pyavd_utils.schema_store import SchemaName as _SchemaName
 
 class ValidationError(Exception): ...
 class ValidationStoreNotInitializedError(ValidationError): ...
@@ -41,11 +42,23 @@ class Configuration:
         warn_eos_config_keys: bool = False,
     ) -> None: ...
 
+class SourceSpan:
+    """Zero-based UTF-8 byte range in the original uncompressed input."""
+
+    start: int
+    """Inclusive start offset."""
+    end: int
+    """Exclusive end offset; equal offsets represent a zero-width span."""
+
 class Violation:
     """Input data violates the schema."""
 
     message: str
     """String detailing the violation."""
+    source: str | None
+    """Opaque caller-provided source identifier, if available."""
+    span: SourceSpan | None
+    """Range associated with this finding, if available."""
     path: list[str]
     """Path to the data which the violation concerns."""
 
@@ -54,6 +67,10 @@ class Deprecation:
 
     message: str
     """String detailing the deprecation."""
+    source: str | None
+    """Opaque caller-provided source identifier, if available."""
+    span: SourceSpan | None
+    """Range associated with this finding, if available."""
     path: list[str]
     """Path to the data which uses a deprecated data model."""
     removed: bool
@@ -72,6 +89,10 @@ class IgnoredEosConfigKey:
 
     message: str
     """String detailing the ignored key."""
+    source: str | None
+    """Opaque caller-provided source identifier, if available."""
+    span: SourceSpan | None
+    """Range associated with this finding, if available."""
     path: list[str]
     """Path to the ignored key."""
 
@@ -81,6 +102,14 @@ class ValidationResult:
     violations: list[Violation]
     deprecations: list[Deprecation]
     ignored_eos_config_keys: list[IgnoredEosConfigKey]
+    @property
+    def resolved_root_keys(self) -> _ResolvedRootKeys | None:
+        """
+        Resolved dynamic root keys for use with `schema_store.get_schema_info`.
+
+        AVD Design returns this object even when no dynamic keys match.
+        Other schemas return `None`.
+        """
 
 class ValidatedDataResult:
     """Result of data validation including the validated data as JSON."""
@@ -90,15 +119,15 @@ class ValidatedDataResult:
 
 def validate_json(
     data_as_json: str,
-    schema_name: Literal["eos_config", "avd_design", "cv_deploy"],
+    schema_name: _SchemaName,
     configuration: Configuration | None = None,
 ) -> ValidationResult:
     """
-    Validate data against a schema specified by name.
+    Validate data against the selected schema.
 
     Args:
         data_as_json: Structured data dumped as JSON.
-        schema_name: The name of the schema to validate against.
+        schema_name: The schema to validate against.
         configuration: Optional configuration for validation behavior.
 
     Returns:
@@ -113,17 +142,17 @@ def validate_json(
 
 def get_validated_data(
     data_as_json: str,
-    schema_name: Literal["eos_config", "avd_design", "cv_deploy"],
+    schema_name: _SchemaName,
     configuration: Configuration | None = None,
 ) -> ValidatedDataResult:
     """
-    Validate data against a schema specified by name and return the data after coercion and validation.
+    Validate data against the selected schema and return the data after coercion and validation.
 
     This returned data is the type-coerced data encoded as JSON, which also contains default values that got inserted during validation.
 
     Args:
         data_as_json: Structured data dumped as JSON.
-        schema_name: The name of the schema to validate against.
+        schema_name: The schema to validate against.
         configuration: Optional configuration for validation behavior.
 
     Returns:
@@ -143,11 +172,15 @@ def validate_json_with_adhoc_schema(
     configuration: Configuration | None = None,
 ) -> ValidationResult:
     """
-    Validate data against the given schema.
+    Validate data against an ad hoc dictionary-root schema.
+
+    Root properties such as ``dynamic_keys`` and ``$defs`` are supported. References
+    within this document use the schema name ``adhoc``, for example
+    ``adhoc#/$defs/value``. The root's ``$id`` is metadata and does not change that name.
 
     Args:
         data_as_json: Structured data dumped as JSON.
-        schema_as_json: A fully resolved schema dumped as JSON.
+        schema_as_json: A dictionary-root schema dumped as JSON.
         configuration: Optional configuration for validation behavior.
 
     Returns:

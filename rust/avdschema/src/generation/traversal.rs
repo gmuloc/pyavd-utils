@@ -9,7 +9,10 @@
 //! whether a consumer wants to inspect its descendants. This module combines
 //! those two perspectives while walking the schema. It deliberately does not
 //! retain a second graph: occurrence state exists only for the duration of a
-//! visitor call, and children are resolved only when the visitor requests them.
+//! visitor call. The selected schema is compiled completely before traversal;
+//! pruning avoids descendant occurrence expansion, not schema compilation.
+//! Generation policies do not participate in runtime validation or change the
+//! runtime archive layout.
 
 #![allow(
     clippy::as_conversions,
@@ -20,28 +23,20 @@
 use indexmap::IndexMap;
 
 use crate::CompileError;
+use crate::DynamicKeySource;
 use crate::SchemaDiagnostic;
+use crate::SchemaPath;
+use crate::SchemaPathElement;
 use crate::StoreSource;
+use crate::any::SourceLayer;
 use crate::any::SourceSchema;
 use crate::compiled::Common;
 use crate::compiled::CompiledStore;
 use crate::compiled::DictSchema;
 use crate::compiled::ListSchema;
 use crate::compiled::SchemaId;
-use crate::resolve::resolve_ref::resolve_ref;
-
-/// Identifies how an occurrence is connected to its parent schema.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SchemaRelation<'a> {
-    /// The selected named schema.
-    Root,
-    /// A statically named dictionary key.
-    Key(&'a str),
-    /// A dictionary key selected through a dynamic-key path.
-    DynamicKey(&'a str),
-    /// The item schema of a list.
-    Items,
-}
+use crate::dict::SourceRootDict;
+use crate::source_layers::expand_layers;
 
 /// Controls whether traversal continues below the current occurrence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +47,57 @@ pub(crate) enum TraversalControl {
     SkipChildren,
 }
 
+/// Policy for dictionary documentation boundaries during generation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum HiddenKeysPolicy {
+    /// Visit children regardless of dictionary documentation settings.
+    Expand,
+    /// Prune hidden cross-schema references while expanding other hidden schemas.
+    PruneCrossSchemaReferences,
+    /// Preserve Markdown's direct rendering of nonempty dictionary item keys.
+    PruneExceptDictionaryItems,
+}
+
+/// Shared traversal policies configured by each generator.
+///
+/// Visitors can additionally prune occurrences based on consumer-specific
+/// knowledge, such as whether a Python model already exists for a reference.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TraversalConfig {
+    /// Whether dictionary documentation boundaries suppress descent.
+    pub hidden_keys: HiddenKeysPolicy,
+    /// Whether removed fields are visited at all. The root is always visited.
+    pub include_removed: bool,
+}
+
+impl TraversalConfig {
+    /// Decide whether policy permits descent after the visitor enters an occurrence.
+    ///
+    /// Hidden boundaries still receive `enter` and `leave` callbacks. The
+    /// dictionary-item exception preserves Markdown's direct rendering of
+    /// nonempty item keys independently of the item's `hide_keys` setting.
+    fn should_descend(self, occurrence: &SchemaOccurrence<'_>) -> bool {
+        let hidden = occurrence
+            .common()
+            .documentation_options
+            .as_ref()
+            .is_some_and(|options| options.hide_keys);
+        if !hidden {
+            return true;
+        }
+        match self.hidden_keys {
+            HiddenKeysPolicy::Expand => true,
+            HiddenKeysPolicy::PruneCrossSchemaReferences => !occurrence
+                .references()
+                .any(|reference| reference.schema_name() != occurrence.path().schema_name()),
+            HiddenKeysPolicy::PruneExceptDictionaryItems => {
+                occurrence.relation() == Some(&SchemaPathElement::Items)
+                    && occurrence.dict().is_some_and(|dict| !dict.keys.is_empty())
+            }
+        }
+    }
+}
+
 /// Effective schema data and source context for one visited occurrence.
 ///
 /// The effective data comes from the deduplicated compiled store. The path and
@@ -60,21 +106,22 @@ pub(crate) enum TraversalControl {
 #[derive(Debug)]
 pub(crate) struct SchemaOccurrence<'a> {
     compiled: &'a CompiledStore,
-    path: &'a [String],
-    relation: SchemaRelation<'a>,
+    path: &'a SchemaPath,
     schema_id: SchemaId,
-    pure_references: Vec<&'a str>,
+    layers: &'a [SourceLayer<'a>],
 }
 
-impl<'a> SchemaOccurrence<'a> {
+impl SchemaOccurrence<'_> {
     /// Absolute source-schema path of this use-site.
-    pub(crate) fn path(&self) -> &[String] {
+    pub(crate) fn path(&self) -> &SchemaPath {
         self.path
     }
 
-    /// Relationship between this occurrence and its parent.
-    pub(crate) fn relation(&self) -> SchemaRelation<'a> {
-        self.relation
+    /// Edge from the parent to this occurrence, borrowed from its schema path.
+    /// The selected root has no parent edge and returns `None`.
+    /// Definitions are resolved as reference targets, not visited as child occurrences.
+    pub(crate) fn relation(&self) -> Option<&SchemaPathElement> {
+        self.path.elements().last()
     }
 
     /// Identity of the effective node in the compiled schema tables.
@@ -86,8 +133,23 @@ impl<'a> SchemaOccurrence<'a> {
     ///
     /// Consumers decide whether a reference has an existing representation or
     /// whether traversal should continue into its effective children.
-    pub(crate) fn pure_references(&self) -> &[&str] {
-        &self.pure_references
+    pub(crate) fn pure_references(&self) -> impl Iterator<Item = &SchemaPath> {
+        self.layers
+            .iter()
+            .copied()
+            .take_while(is_pure_reference)
+            .filter_map(SourceLayer::schema_ref)
+    }
+
+    /// References contributing to this occurrence, in layer precedence order.
+    ///
+    /// Unlike `pure_references`, this includes layers with local overrides.
+    /// References belong to a use-site, not to an interned runtime schema ID.
+    pub(crate) fn references(&self) -> impl Iterator<Item = &SchemaPath> {
+        self.layers
+            .iter()
+            .copied()
+            .filter_map(SourceLayer::schema_ref)
     }
 
     /// Properties shared by every effective schema type.
@@ -101,6 +163,16 @@ impl<'a> SchemaOccurrence<'a> {
             return None;
         };
         Some(&self.compiled.lists[index as usize])
+    }
+
+    /// Return whether this occurrence declares AVD Design dynamic keys.
+    pub(crate) fn has_dynamic_keys(&self) -> bool {
+        self.path.elements().is_empty()
+            && self
+                .compiled
+                .avd_design_root
+                .as_ref()
+                .is_some_and(|root| !root.dynamic_keys.is_empty())
     }
 
     /// Effective dictionary schema when this occurrence is a dictionary.
@@ -131,7 +203,7 @@ pub(crate) trait SchemaVisitor {
     fn leave(&mut self, occurrence: &SchemaOccurrence<'_>) -> Result<(), Self::Error>;
 }
 
-/// Compiled schema paired with a lazy, occurrence-aware traversal strategy.
+/// Compiled schema paired with an occurrence-aware generation traversal.
 ///
 /// Constructing a traverser performs complete schema compilation, including
 /// reference and type validation. Walking is separate: it recreates only the
@@ -141,8 +213,8 @@ pub(crate) trait SchemaVisitor {
 pub(crate) struct SchemaTraverser<'a> {
     source: &'a StoreSource,
     compiled: CompiledStore,
-    schema_name: &'a str,
-    root_source: &'a SourceSchema,
+    schema_name: crate::SchemaName,
+    root_source: &'a SourceRootDict,
     root_id: SchemaId,
 }
 
@@ -150,22 +222,22 @@ impl<'a> SchemaTraverser<'a> {
     /// Compile the selected schema and prepare it for one or more traversals.
     pub(crate) fn compile(
         source: &'a StoreSource,
-        schema_name: &'a str,
+        schema_name: crate::SchemaName,
     ) -> Result<Self, CompileError> {
         let compiled = CompiledStore::compile_schema(source, schema_name)?;
         let root_source = source
             .get(schema_name)
             .map_err(|error| SchemaDiagnostic::Reference {
-                schema_path: vec![schema_name.to_owned()],
-                reference: format!("{schema_name}#"),
+                schema_path: SchemaPath::root(schema_name),
+                reference: SchemaPath::root(schema_name),
                 error: error.into(),
             })?;
         let root_id =
             *compiled
                 .roots
-                .get(schema_name)
+                .get(&schema_name)
                 .ok_or_else(|| SchemaDiagnostic::StructuralCycle {
-                    schema_path: vec![schema_name.to_owned()],
+                    schema_path: SchemaPath::root(schema_name),
                 })?;
         Ok(Self {
             source,
@@ -181,52 +253,70 @@ impl<'a> SchemaTraverser<'a> {
         &self.compiled
     }
 
-    /// Visit the root and all descendants requested by `visitor`.
-    pub(crate) fn traverse<V: SchemaVisitor>(&self, visitor: &mut V) -> Result<(), V::Error> {
+    /// Visit occurrences allowed by both the generation policy and the visitor.
+    pub(crate) fn traverse<V: SchemaVisitor>(
+        &self,
+        visitor: &mut V,
+        config: TraversalConfig,
+    ) -> Result<(), V::Error> {
         self.visit(
-            &[self.root_source],
+            &[SourceLayer::root(self.root_source)],
             self.root_id,
-            vec![self.schema_name.to_owned()],
-            SchemaRelation::Root,
+            SchemaPath::root(self.schema_name),
             visitor,
+            config,
         )
     }
 
+    /// Visit one occurrence and any descendants permitted by both policies.
+    ///
+    /// Removed non-root occurrences are excluded before either visitor callback.
+    /// Hidden-key boundaries instead suppress only descendants: a successful
+    /// `enter` is paired with `leave` when traversal completes without error.
     fn visit<V: SchemaVisitor>(
         &self,
-        declared_layers: &[&'a SourceSchema],
+        declared_layers: &[SourceLayer<'a>],
         schema_id: SchemaId,
-        path: Vec<String>,
-        relation: SchemaRelation<'_>,
+        path: SchemaPath,
         visitor: &mut V,
+        config: TraversalConfig,
     ) -> Result<(), V::Error> {
+        if !config.include_removed
+            && !path.elements().is_empty()
+            && common(&self.compiled, schema_id)
+                .deprecation
+                .as_ref()
+                .is_some_and(|deprecation| deprecation.removed)
+        {
+            return Ok(());
+        }
         let layers = expand_layers(self.source, declared_layers, &path)?;
-        let pure_references = layers
-            .iter()
-            .copied()
-            .take_while(|schema| is_pure_reference(schema))
-            .filter_map(schema_ref)
-            .collect();
         let occurrence = SchemaOccurrence {
             compiled: &self.compiled,
             path: &path,
-            relation,
             schema_id,
-            pure_references,
+            layers: &layers,
         };
 
-        if visitor.enter(&occurrence)? == TraversalControl::Descend {
-            self.visit_children(&layers, schema_id, &path, visitor)?;
+        if visitor.enter(&occurrence)? == TraversalControl::Descend
+            && config.should_descend(&occurrence)
+        {
+            self.visit_children(&layers, schema_id, &path, visitor, config)?;
         }
         visitor.leave(&occurrence)
     }
 
+    /// Visit children in compiled schema order with their declared source layers.
+    ///
+    /// Source context is reconstructed only for visited occurrences; anonymous
+    /// list items and static or dynamic dictionary keys retain distinct relations.
     fn visit_children<V: SchemaVisitor>(
         &self,
-        layers: &[&'a SourceSchema],
+        layers: &[SourceLayer<'a>],
         schema_id: SchemaId,
-        path: &[String],
+        path: &SchemaPath,
         visitor: &mut V,
+        config: TraversalConfig,
     ) -> Result<(), V::Error> {
         match schema_id {
             SchemaId::Bool(_) | SchemaId::Int(_) | SchemaId::Str(_) => Ok(()),
@@ -234,10 +324,11 @@ impl<'a> SchemaTraverser<'a> {
                 let list = &self.compiled.lists[index as usize];
                 let item_layers = layers
                     .iter()
-                    .filter_map(|schema| match schema {
-                        SourceSchema::List(schema) => schema.items.as_deref(),
+                    .filter_map(|layer| match layer {
+                        SourceLayer::Schema(SourceSchema::List(schema)) => schema.items.as_deref(),
                         _ => None,
                     })
+                    .map(SourceLayer::schema)
                     .collect::<Vec<_>>();
                 if let Some(item_id) = list.items
                     && !item_layers.is_empty()
@@ -245,43 +336,53 @@ impl<'a> SchemaTraverser<'a> {
                     self.visit(
                         &item_layers,
                         item_id,
-                        path_with(path, "items"),
-                        SchemaRelation::Items,
+                        path.child(SchemaPathElement::Items),
                         visitor,
+                        config,
                     )?;
                 }
                 Ok(())
             }
             SchemaId::Dict(index) => {
                 let dict = &self.compiled.dicts[index as usize];
-                let key_layers = dict_child_layers(layers, false);
+                let key_layers = dict_child_layers(layers);
                 for (name, child_id) in &dict.keys {
-                    let declared = key_layers.get(name.as_str()).ok_or_else(|| {
-                        CompileError::from(SchemaDiagnostic::StructuralCycle {
-                            schema_path: path_with(path, name),
-                        })
-                    })?;
+                    let (source_key, declared) =
+                        key_layers.get_key_value(name.as_str()).ok_or_else(|| {
+                            CompileError::from(SchemaDiagnostic::StructuralCycle {
+                                schema_path: path.clone(),
+                            })
+                        })?;
                     self.visit(
                         declared,
                         *child_id,
-                        path_with(&path_with(path, "keys"), name),
-                        SchemaRelation::Key(name),
+                        path.child(SchemaPathElement::Key {
+                            key: (*source_key).clone(),
+                        }),
                         visitor,
+                        config,
                     )?;
                 }
-                let dynamic_key_layers = dict_child_layers(layers, true);
-                for (name, child_id) in &dict.dynamic_keys {
-                    let declared = dynamic_key_layers.get(name.as_str()).ok_or_else(|| {
+                let dynamic_key_layers = dynamic_child_layers(layers);
+                let dynamic_keys = self
+                    .compiled
+                    .avd_design_root
+                    .as_ref()
+                    .filter(|_| path.elements().is_empty())
+                    .into_iter()
+                    .flat_map(|root| root.dynamic_keys.iter());
+                for (source, child_id) in dynamic_keys {
+                    let declared = dynamic_key_layers.get(source).ok_or_else(|| {
                         CompileError::from(SchemaDiagnostic::StructuralCycle {
-                            schema_path: path_with(path, name),
+                            schema_path: path.clone(),
                         })
                     })?;
                     self.visit(
                         declared,
                         *child_id,
-                        path_with(&path_with(path, "dynamic_keys"), name),
-                        SchemaRelation::DynamicKey(name),
+                        path.child(SchemaPathElement::DynamicKey { source: *source }),
                         visitor,
+                        config,
                     )?;
                 }
                 Ok(())
@@ -291,80 +392,55 @@ impl<'a> SchemaTraverser<'a> {
 }
 
 fn dict_child_layers<'a>(
-    layers: &[&'a SourceSchema],
-    dynamic: bool,
-) -> IndexMap<&'a str, Vec<&'a SourceSchema>> {
+    layers: &[SourceLayer<'a>],
+) -> IndexMap<&'a crate::SchemaKey, Vec<SourceLayer<'a>>> {
     let mut children = IndexMap::new();
-    for schema in layers {
-        let SourceSchema::Dict(schema) = schema else {
-            continue;
+    for layer in layers {
+        let map = match layer {
+            SourceLayer::Root(schema) => schema.keys.as_ref(),
+            SourceLayer::Schema(SourceSchema::Dict(schema)) => schema.keys.as_ref(),
+            SourceLayer::Schema(_) => None,
         };
-        let map = if dynamic {
-            schema.dynamic_keys.as_ref()
-        } else {
-            schema.keys.as_ref()
-        };
-        if let Some(map) = map {
-            for (name, child) in map {
+        for (name, child) in map.into_iter().flat_map(|map| map.iter()) {
+            children
+                .entry(name)
+                .or_insert_with(Vec::new)
+                .push(SourceLayer::schema(child));
+        }
+    }
+    children
+}
+
+fn dynamic_child_layers<'a>(
+    layers: &[SourceLayer<'a>],
+) -> IndexMap<DynamicKeySource, Vec<SourceLayer<'a>>> {
+    let mut children = IndexMap::new();
+    for layer in layers {
+        if let SourceLayer::Root(schema) = layer {
+            for (source, child) in schema.dynamic_keys.iter().flat_map(|map| map.iter()) {
                 children
-                    .entry(name.as_str())
+                    .entry(*source)
                     .or_insert_with(Vec::new)
-                    .push(child);
+                    .push(SourceLayer::schema(child));
             }
         }
     }
     children
 }
 
-fn expand_layers<'a>(
-    store: &'a StoreSource,
-    declared_layers: &[&'a SourceSchema],
-    path: &[String],
-) -> Result<Vec<&'a SourceSchema>, CompileError> {
-    let Some(first) = declared_layers.first().copied() else {
-        return Err(SchemaDiagnostic::StructuralCycle {
-            schema_path: path.to_vec(),
+fn is_pure_reference(layer: &SourceLayer<'_>) -> bool {
+    match layer {
+        SourceLayer::Root(schema) => {
+            base_is_pure(&schema.base)
+                && schema.keys.is_none()
+                && schema.dynamic_keys.is_none()
+                && schema.allow_other_keys.is_none()
+                && schema.schema_defs.is_none()
+                && schema.schema_id.is_none()
+                && schema.schema_schema.is_none()
         }
-        .into());
-    };
-    let mut result = Vec::new();
-    for declared in declared_layers {
-        let mut layer = *declared;
-        let mut chain = Vec::new();
-        loop {
-            if schema_type(first) != schema_type(layer) {
-                return Err(SchemaDiagnostic::TypeMismatch {
-                    expected: schema_type(first),
-                    found: schema_type(layer),
-                }
-                .into());
-            }
-            chain.push(std::ptr::from_ref(layer));
-            result.push(layer);
-            let Some(reference) = schema_ref(layer) else {
-                break;
-            };
-            layer = resolve_ref(reference, store).map_err(|error| SchemaDiagnostic::Reference {
-                schema_path: path.to_vec(),
-                reference: reference.to_owned(),
-                error,
-            })?;
-            if chain.contains(&std::ptr::from_ref(layer)) {
-                return Err(SchemaDiagnostic::ReferenceCycle {
-                    schema_path: path.to_vec(),
-                    reference: reference.to_owned(),
-                }
-                .into());
-            }
-        }
-    }
-    Ok(result)
-}
-
-fn is_pure_reference(schema: &SourceSchema) -> bool {
-    match schema {
-        SourceSchema::Bool(schema) => base_is_pure(&schema.base),
-        SourceSchema::Int(schema) => {
+        SourceLayer::Schema(SourceSchema::Bool(schema)) => base_is_pure(&schema.base),
+        SourceLayer::Schema(SourceSchema::Int(schema)) => {
             base_is_pure(&schema.base)
                 && schema.min.is_none()
                 && schema.max.is_none()
@@ -372,7 +448,7 @@ fn is_pure_reference(schema: &SourceSchema) -> bool {
                 && schema.valid_values.dynamic_valid_values.is_none()
                 && schema.convert_types.convert_types.is_none()
         }
-        SourceSchema::Str(schema) => {
+        SourceLayer::Schema(SourceSchema::Str(schema)) => {
             base_is_pure(&schema.base)
                 && schema.convert_to_lower_case.is_none()
                 && schema.format.is_none()
@@ -383,7 +459,7 @@ fn is_pure_reference(schema: &SourceSchema) -> bool {
                 && schema.valid_values.dynamic_valid_values.is_none()
                 && schema.convert_types.convert_types.is_none()
         }
-        SourceSchema::List(schema) => {
+        SourceLayer::Schema(SourceSchema::List(schema)) => {
             base_is_pure(&schema.base)
                 && schema.items.is_none()
                 && schema.min_length.is_none()
@@ -392,14 +468,8 @@ fn is_pure_reference(schema: &SourceSchema) -> bool {
                 && schema.unique_keys.is_none()
                 && schema.allow_duplicate_primary_key.is_none()
         }
-        SourceSchema::Dict(schema) => {
-            base_is_pure(&schema.base)
-                && schema.keys.is_none()
-                && schema.dynamic_keys.is_none()
-                && schema.allow_other_keys.is_none()
-                && schema.schema_defs.is_none()
-                && schema.schema_id.is_none()
-                && schema.schema_schema.is_none()
+        SourceLayer::Schema(SourceSchema::Dict(schema)) => {
+            base_is_pure(&schema.base) && schema.keys.is_none() && schema.allow_other_keys.is_none()
         }
     }
 }
@@ -409,26 +479,6 @@ fn base_is_pure<T: crate::base::DataValue>(base: &crate::base::Base<T>) -> bool 
         && base.display_name.is_none()
         && base.required.is_none()
         && base.schema_ref.is_some()
-}
-
-fn schema_ref(schema: &SourceSchema) -> Option<&str> {
-    match schema {
-        SourceSchema::Bool(schema) => schema.base.schema_ref.as_deref(),
-        SourceSchema::Int(schema) => schema.base.schema_ref.as_deref(),
-        SourceSchema::Str(schema) => schema.base.schema_ref.as_deref(),
-        SourceSchema::List(schema) => schema.base.schema_ref.as_deref(),
-        SourceSchema::Dict(schema) => schema.base.schema_ref.as_deref(),
-    }
-}
-
-fn schema_type(schema: &SourceSchema) -> &'static str {
-    match schema {
-        SourceSchema::Bool(_) => "bool",
-        SourceSchema::Int(_) => "int",
-        SourceSchema::Str(_) => "str",
-        SourceSchema::List(_) => "list",
-        SourceSchema::Dict(_) => "dict",
-    }
 }
 
 fn common(store: &CompiledStore, schema_id: SchemaId) -> &Common {
@@ -441,25 +491,22 @@ fn common(store: &CompiledStore, schema_id: SchemaId) -> &Common {
     }
 }
 
-fn path_with(path: &[String], element: &str) -> Vec<String> {
-    let mut result = path.to_vec();
-    result.push(element.to_owned());
-    result
-}
-
 #[cfg(test)]
 mod tests {
+    use super::HiddenKeysPolicy;
     use super::SchemaOccurrence;
-    use super::SchemaRelation;
     use super::SchemaTraverser;
     use super::SchemaVisitor;
+    use super::TraversalConfig;
     use super::TraversalControl;
     use crate::Load as _;
+    use crate::SchemaPath;
+    use crate::SchemaPathElement;
     use crate::StoreSource;
 
     #[derive(Default)]
     struct RecordingVisitor {
-        visits: Vec<(Vec<String>, Vec<String>)>,
+        visits: Vec<(SchemaPath, Vec<String>)>,
     }
 
     impl SchemaVisitor for RecordingVisitor {
@@ -470,14 +517,14 @@ mod tests {
             occurrence: &SchemaOccurrence<'_>,
         ) -> Result<TraversalControl, Self::Error> {
             self.visits.push((
-                occurrence.path().to_vec(),
+                occurrence.path().clone(),
                 occurrence
                     .pure_references()
-                    .iter()
                     .map(ToString::to_string)
                     .collect(),
             ));
-            if occurrence.relation() == SchemaRelation::Key("first") {
+            if matches!(occurrence.relation(), Some(SchemaPathElement::Key { key }) if key.as_str() == "first")
+            {
                 Ok(TraversalControl::SkipChildren)
             } else {
                 Ok(TraversalControl::Descend)
@@ -493,45 +540,65 @@ mod tests {
     fn traversal_preserves_occurrence_context_and_honors_skips() {
         let store = StoreSource::from_json(
             r#"{
-                "shared": {
+                "cv_deploy": {
                     "type": "dict",
                     "keys": {"value": {"type": "str"}}
                 },
-                "model": {
+                "eos_designs_facts_protocol": {
                     "type": "dict",
                     "keys": {
-                        "first": {"type": "dict", "$ref": "shared#"},
-                        "second": {"type": "dict", "$ref": "shared#"}
+                        "first": {"type": "dict", "$ref": "cv_deploy#"},
+                        "second": {"type": "dict", "$ref": "cv_deploy#"}
                     }
                 }
             }"#,
         )
         .unwrap();
-        let traverser = SchemaTraverser::compile(&store, "model").unwrap();
+        let traverser =
+            SchemaTraverser::compile(&store, crate::SchemaName::EosDesignsFactsProtocol).unwrap();
         let mut visitor = RecordingVisitor::default();
 
-        traverser.traverse(&mut visitor).unwrap();
+        traverser
+            .traverse(
+                &mut visitor,
+                TraversalConfig {
+                    hidden_keys: HiddenKeysPolicy::Expand,
+                    include_removed: true,
+                },
+            )
+            .unwrap();
 
         assert_eq!(
             visitor.visits,
             vec![
-                (vec!["model".to_owned()], Vec::new()),
                 (
-                    vec!["model".to_owned(), "keys".to_owned(), "first".to_owned()],
-                    vec!["shared#".to_owned()],
+                    SchemaPath::root("eos_designs_facts_protocol".parse().unwrap()),
+                    Vec::new()
                 ),
                 (
-                    vec!["model".to_owned(), "keys".to_owned(), "second".to_owned()],
-                    vec!["shared#".to_owned()],
+                    SchemaPath::root("eos_designs_facts_protocol".parse().unwrap()).child(
+                        SchemaPathElement::Key {
+                            key: "first".parse().unwrap(),
+                        }
+                    ),
+                    vec!["cv_deploy#".to_owned()],
                 ),
                 (
-                    vec![
-                        "model".to_owned(),
-                        "keys".to_owned(),
-                        "second".to_owned(),
-                        "keys".to_owned(),
-                        "value".to_owned(),
-                    ],
+                    SchemaPath::root("eos_designs_facts_protocol".parse().unwrap()).child(
+                        SchemaPathElement::Key {
+                            key: "second".parse().unwrap(),
+                        }
+                    ),
+                    vec!["cv_deploy#".to_owned()],
+                ),
+                (
+                    SchemaPath::root("eos_designs_facts_protocol".parse().unwrap())
+                        .child(SchemaPathElement::Key {
+                            key: "second".parse().unwrap(),
+                        })
+                        .child(SchemaPathElement::Key {
+                            key: "value".parse().unwrap(),
+                        }),
                     Vec::new(),
                 ),
             ]

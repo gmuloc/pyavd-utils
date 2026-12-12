@@ -86,6 +86,7 @@ pub(crate) mod _passwords {
     #[cfg(feature = "simple-7")]
     #[pyfunction]
     /// Decrypt (deobfuscate) a password from insecure type-7.
+    /// The salt prefix must be two ASCII decimal digits (00-15).
     pub(crate) fn simple_7_decrypt(data: &str) -> Result<String, Simple7PyError> {
         Ok(::passwords::simple_7_decrypt(data)?)
     }

@@ -19,22 +19,43 @@ use criterion::criterion_main;
 use pyo3::types::PyAnyMethods as _;
 use pyo3::types::PyDict;
 use python_bindings::_bindings;
-use test_schema_store::get_store_gz_path;
-
-const TEST_DATA: &str = r#"{"fabric_name":"foo","type":"l3ls-evpn"}"#;
+use test_schema_store::get_store_path;
 
 static INIT_PY: OnceLock<()> = OnceLock::new();
 static INIT_STORE: OnceLock<()> = OnceLock::new();
-static STORE_ARCHIVE_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+static TEST_DATA: OnceLock<String> = OnceLock::new();
+static STRING_TEST_DATA: OnceLock<String> = OnceLock::new();
 
-fn get_store_archive_path() -> &'static std::path::PathBuf {
-    STORE_ARCHIVE_PATH.get_or_init(|| {
-        let source_path = get_store_gz_path();
-        let source = StoreSource::from_file(Some(source_path)).unwrap();
-        let archive_path = source_path.with_file_name("schemas.rkyv");
-        Store::compile_to_file(&source, &archive_path).unwrap();
-        archive_path
-    })
+fn eos_config_json(interface_count: usize, string_descriptions: bool) -> String {
+    let mut data = String::from("{\"ethernet_interfaces\":[");
+    for interface_index in 1..=interface_count {
+        if interface_index > 1 {
+            data.push(',');
+        }
+        data.push_str("{\"name\":\"Ethernet");
+        data.push_str(&interface_index.to_string());
+        data.push_str("\",\"description\":");
+        if string_descriptions {
+            data.push('"');
+        }
+        data.push_str(&(10_000 + interface_index).to_string());
+        if string_descriptions {
+            data.push('"');
+        }
+        data.push('}');
+    }
+    data.push_str("]}");
+    data
+}
+
+fn benchmark_data(string_descriptions: bool) -> &'static str {
+    let cell = if string_descriptions {
+        &STRING_TEST_DATA
+    } else {
+        &TEST_DATA
+    };
+    cell.get_or_init(|| eos_config_json(256, string_descriptions))
+        .as_str()
 }
 
 fn setup_python_with_store() {
@@ -50,8 +71,17 @@ fn setup_python_with_store() {
                 .getattr("_schema_store")
                 .unwrap();
             let kwargs = PyDict::new(py);
-            let file = py.detach(get_store_archive_path);
-            kwargs.set_item("file", file).unwrap();
+            let file = py.detach(|| {
+                let source = StoreSource::from_file(Some(get_store_path())).unwrap();
+                let archive = std::path::PathBuf::from(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../test_schema_store/tmp"
+                ))
+                .join(format!("codspeed-python-{}.rkyv", std::process::id()));
+                Store::compile_to_file(&source, &archive).unwrap();
+                archive
+            });
+            kwargs.set_item("file", &file).unwrap();
             module
                 .call_method("init_store_from_file", (), Some(&kwargs))
                 .unwrap();
@@ -59,54 +89,131 @@ fn setup_python_with_store() {
     });
 }
 
-fn benchmark_schema_store_loading(criterion: &mut Criterion) {
-    let schema_source = std::fs::read(get_store_gz_path()).unwrap();
-    let schema_archive = get_store_archive_path();
-    let mut group = criterion.benchmark_group("sample-size-10");
-    group.sample_size(10);
-    group.bench_function("compile_store_from_gzip", |bencher| {
-        bencher.iter(|| {
-            std::hint::black_box(
-                Store::from_gz_bytes(std::hint::black_box(schema_source.as_slice())).unwrap(),
-            );
-        });
-    });
-    group.bench_function("map_compiled_store", |bencher| {
-        bencher.iter(|| {
-            std::hint::black_box(Store::from_file(std::hint::black_box(schema_archive)).unwrap());
-        });
-    });
-    group.finish();
-}
-
 fn benchmark_get_validated_data(criterion: &mut Criterion) {
     setup_python_with_store();
-    criterion.bench_function("get_validated_data", |bencher| {
-        pyo3::Python::attach(|py| {
-            let module = py
-                .import("_bindings")
-                .unwrap()
-                .getattr("_validation")
-                .unwrap();
-            bencher.iter(|| {
-                let kwargs = PyDict::new(py);
-                kwargs
-                    .set_item("data_as_json", std::hint::black_box(TEST_DATA))
+    for string_descriptions in [false, true] {
+        let data = benchmark_data(string_descriptions);
+        let name = if string_descriptions {
+            "python_bindings/valid_strings/get_validated_data"
+        } else {
+            "python_bindings/get_validated_data"
+        };
+        criterion.bench_function(name, |bencher| {
+            pyo3::Python::attach(|py| {
+                let module = py
+                    .import("_bindings")
+                    .unwrap()
+                    .getattr("_validation")
                     .unwrap();
-                kwargs.set_item("schema_name", "avd_design").unwrap();
-                std::hint::black_box(
-                    module
-                        .call_method("get_validated_data", (), Some(&kwargs))
+                let schema_name = py
+                    .get_type::<avdschema::SchemaName>()
+                    .getattr("EosConfig")
+                    .unwrap();
+                let preflight = PyDict::new(py);
+                preflight.set_item("data_as_json", data).unwrap();
+                preflight.set_item("schema_name", &schema_name).unwrap();
+                let result = module
+                    .call_method("get_validated_data", (), Some(&preflight))
+                    .unwrap();
+                assert_eq!(
+                    result
+                        .getattr("validation_result")
+                        .unwrap()
+                        .getattr("violations")
+                        .unwrap()
+                        .len()
                         .unwrap(),
+                    0,
+                    "Python benchmark fixture must validate"
                 );
+                let validated_data: String =
+                    result.getattr("validated_data").unwrap().extract().unwrap();
+                let actual: serde_json::Value = serde_json::from_str(&validated_data).unwrap();
+                let mut expected: serde_json::Value = serde_json::from_str(data).unwrap();
+                if let Some(interfaces) = expected
+                    .get_mut("ethernet_interfaces")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    for interface in interfaces {
+                        if let Some(description) = interface.get_mut("description")
+                            && !description.is_string()
+                        {
+                            *description = serde_json::Value::String(description.to_string());
+                        }
+                    }
+                }
+                assert_eq!(
+                    actual, expected,
+                    "Python benchmark fixture must coerce descriptions"
+                );
+                bencher.iter(|| {
+                    let kwargs = PyDict::new(py);
+                    kwargs
+                        .set_item("data_as_json", std::hint::black_box(data))
+                        .unwrap();
+                    kwargs.set_item("schema_name", &schema_name).unwrap();
+                    std::hint::black_box(
+                        module
+                            .call_method("get_validated_data", (), Some(&kwargs))
+                            .unwrap(),
+                    );
+                });
             });
         });
-    });
+    }
+}
+
+fn benchmark_validate_json(criterion: &mut Criterion) {
+    setup_python_with_store();
+    for string_descriptions in [false, true] {
+        let data = benchmark_data(string_descriptions);
+        let name = if string_descriptions {
+            "python_bindings/valid_strings/validate_json"
+        } else {
+            "python_bindings/validate_json"
+        };
+        criterion.bench_function(name, |bencher| {
+            pyo3::Python::attach(|py| {
+                let module = py
+                    .import("_bindings")
+                    .unwrap()
+                    .getattr("_validation")
+                    .unwrap();
+                let schema_name = py
+                    .get_type::<avdschema::SchemaName>()
+                    .getattr("EosConfig")
+                    .unwrap();
+                let preflight = PyDict::new(py);
+                preflight.set_item("data_as_json", data).unwrap();
+                preflight.set_item("schema_name", &schema_name).unwrap();
+                let result = module
+                    .call_method("validate_json", (), Some(&preflight))
+                    .unwrap();
+                assert_eq!(
+                    result.getattr("violations").unwrap().len().unwrap(),
+                    0,
+                    "Python benchmark fixture must validate"
+                );
+                bencher.iter(|| {
+                    let kwargs = PyDict::new(py);
+                    kwargs
+                        .set_item("data_as_json", std::hint::black_box(data))
+                        .unwrap();
+                    kwargs.set_item("schema_name", &schema_name).unwrap();
+                    std::hint::black_box(
+                        module
+                            .call_method("validate_json", (), Some(&kwargs))
+                            .unwrap(),
+                    );
+                });
+            });
+        });
+    }
 }
 
 criterion_group!(
     benches,
-    benchmark_schema_store_loading,
-    benchmark_get_validated_data
+    benchmark_get_validated_data,
+    benchmark_validate_json
 );
 criterion_main!(benches);

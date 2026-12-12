@@ -4,9 +4,9 @@
 
 use std::borrow::Cow;
 
-use avdschema::SchemaDataMapping;
-use avdschema::SchemaDataSequence;
-use avdschema::SchemaDataValue;
+use schema_data::SchemaDataMapping;
+use schema_data::SchemaDataSequence;
+use schema_data::SchemaDataValue;
 
 use crate::MappingPair;
 use crate::SequenceItem;
@@ -114,14 +114,13 @@ impl<'a, 'input: 'a> SchemaDataSequence<'a> for YamlSequence<'a, 'input> {
 mod tests {
     use std::borrow::Cow;
 
-    use avdschema::SchemaDataMapping as _;
-    use avdschema::SchemaDataSequence as _;
-    use avdschema::SchemaDataValue as _;
     use avdschema::SchemaView;
     use avdschema::Store;
     use avdschema::StoreSource;
-    use avdschema::resolve_dynamic_keys;
-    use serde_yaml::from_str;
+    use avdschema::resolve_root_keys;
+    use schema_data::SchemaDataMapping as _;
+    use schema_data::SchemaDataSequence as _;
+    use schema_data::SchemaDataValue as _;
 
     use super::YamlMapping;
     use super::YamlSequence;
@@ -132,17 +131,18 @@ mod tests {
     use crate::Span;
     use crate::Value;
     use crate::parse;
+    use crate::serde::from_str;
 
     fn string_value(value: &'static str) -> Value<'static> {
         Value::String(Cow::Borrowed(value))
     }
 
     fn string_node(value: &'static str) -> Node<'static> {
-        Node::new(string_value(value), Span::default())
+        Node::new(string_value(value), Span::default(), None)
     }
 
     fn int_node(value: i64) -> Node<'static> {
-        Node::new(Value::Int(Integer::I64(value)), Span::default())
+        Node::new(Value::Int(Integer::I64(value)), Span::default(), None)
     }
 
     fn mapping_pair(key: Node<'static>, value: Node<'static>) -> MappingPair<'static> {
@@ -150,7 +150,7 @@ mod tests {
     }
 
     fn sequence_item(value: Value<'static>) -> SequenceItem<'static> {
-        SequenceItem::new(Span::default(), Node::new(value, Span::default()))
+        SequenceItem::new(Span::default(), Node::new(value, Span::default(), None))
     }
 
     fn parse_single_document(input: &str) -> Node<'static> {
@@ -165,11 +165,13 @@ mod tests {
             "
 eos_config:
   type: dict
+avd_design:
+  type: dict
   keys:
     key2:
       type: str
       description: this is from key2
-    dynamic:
+    node_type_keys:
       type: list
       items:
         type: dict
@@ -177,7 +179,7 @@ eos_config:
           key:
             type: str
   dynamic_keys:
-    dynamic.key:
+    node_type_keys.key:
       type: int
       max: 10
 ",
@@ -190,7 +192,7 @@ eos_config:
     fn schema_data_value_views_match_value_variants() {
         let mapping = Value::Mapping(vec![mapping_pair(
             string_node("key"),
-            Node::new(Value::Bool(true), Span::default()),
+            Node::new(Value::Bool(true), Span::default(), None),
         )]);
         let sequence = Value::Sequence(vec![sequence_item(Value::Bool(true))]);
         let string = string_value("value");
@@ -218,11 +220,11 @@ eos_config:
         let mapping = vec![
             mapping_pair(
                 string_node("dup"),
-                Node::new(Value::Int(Integer::I64(1)), Span::default()),
+                Node::new(Value::Int(Integer::I64(1)), Span::default(), None),
             ),
             mapping_pair(
                 string_node("dup"),
-                Node::new(Value::Int(Integer::I64(2)), Span::default()),
+                Node::new(Value::Int(Integer::I64(2)), Span::default(), None),
             ),
         ];
         let slice = YamlMapping(mapping.as_slice());
@@ -240,7 +242,7 @@ eos_config:
     fn mapping_lookup_returns_none_for_missing_key() {
         let mapping = vec![mapping_pair(
             string_node("present"),
-            Node::new(Value::Bool(true), Span::default()),
+            Node::new(Value::Bool(true), Span::default(), None),
         )];
 
         assert_eq!(YamlMapping(mapping.as_slice()).get("missing"), None);
@@ -250,7 +252,7 @@ eos_config:
     fn mapping_lookup_ignores_non_string_keys() {
         let mapping = vec![mapping_pair(
             int_node(1),
-            Node::new(string_value("value"), Span::default()),
+            Node::new(string_value("value"), Span::default(), None),
         )];
 
         assert_eq!(YamlMapping(mapping.as_slice()).get("1"), None);
@@ -328,36 +330,47 @@ items:
     #[test]
     fn get_dynamic_keys_handles_string_sequence_wrong_type_and_missing_root() {
         let store = Store::from_json(
-            r#"{"test":{"type":"dict","dynamic_keys":{"name":{"type":"int"},"names":{"type":"bool"},"wrong":{"type":"str"}}}}"#,
+            r#"{"eos_config":{"type":"dict"},"avd_design":{"type":"dict","dynamic_keys":{"node_type_keys.key":{"type":"int"},"network_services_keys.name":{"type":"bool"},"custom_node_type_keys.key":{"type":"str"}}}}"#,
         )
         .unwrap();
-        let Some(SchemaView::Dict(schema)) = store.get("test") else {
+        let Some(SchemaView::AvdDesignRoot(schema)) = store.get(avdschema::SchemaName::AvdDesign)
+        else {
             panic!("test schema should be a dictionary")
         };
 
-        let string_doc = parse_single_document("name: single\n");
+        let string_doc =
+            parse_single_document("node_type_keys: [{key: single}, {key: absent}]\nsingle: 1\n");
         let string_dynamic_keys =
-            resolve_dynamic_keys(schema, (&string_doc.value).as_mapping().unwrap(), None);
+            resolve_root_keys(schema, (&string_doc.value).as_mapping().unwrap(), None);
         assert_eq!(
             string_dynamic_keys.keys().cloned().collect::<Vec<_>>(),
             vec!["single".to_owned()]
         );
 
-        let sequence_doc = parse_single_document("names: [one, two]\n");
+        let sequence_doc = parse_single_document(
+            "network_services_keys: [{name: one}, {name: two}, {name: 7}, {name: true}, {name: 1.5}, {name: 1.0}, {name: 1e0}, {name: null}, {name: {}}]\none: true\ntwo: null\n7: true\ntrue: true\n1.5: true\n1.0: true\n1e0: true\n",
+        );
         let sequence_dynamic_keys =
-            resolve_dynamic_keys(schema, (&sequence_doc.value).as_mapping().unwrap(), None);
+            resolve_root_keys(schema, (&sequence_doc.value).as_mapping().unwrap(), None);
         assert_eq!(
-            sequence_dynamic_keys.keys().cloned().collect::<Vec<_>>(),
-            vec!["one".to_owned(), "two".to_owned()]
+            sequence_dynamic_keys
+                .keys()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>(),
+            std::collections::BTreeSet::from(["one", "two"])
         );
 
-        let wrong_type_doc = parse_single_document("wrong: 7\n");
-        let wrong_type_dynamic_keys =
-            resolve_dynamic_keys(schema, (&wrong_type_doc.value).as_mapping().unwrap(), None);
-        assert!(wrong_type_dynamic_keys.is_empty());
+        for value in ["7", "true", "1.5", "1.0", "1e0", "null", "{}"] {
+            let wrong_type_doc = parse_single_document(&format!(
+                "custom_node_type_keys: [{{key: {value}}}]\n\"{value}\": true\n"
+            ));
+            let wrong_type_dynamic_keys =
+                resolve_root_keys(schema, (&wrong_type_doc.value).as_mapping().unwrap(), None);
+            assert!(wrong_type_dynamic_keys.is_empty(), "accepted {value}");
+        }
 
         let missing_root_doc = parse_single_document("other: value\n");
-        let missing_root_dynamic_keys = resolve_dynamic_keys(
+        let missing_root_dynamic_keys = resolve_root_keys(
             schema,
             (&missing_root_doc.value).as_mapping().unwrap(),
             None,
@@ -368,23 +381,26 @@ items:
     #[test]
     fn schema_keys_include_dynamic_keys_for_parsed_yaml() {
         let store = test_store();
-        let Some(SchemaView::Dict(schema)) = store.get("eos_config") else {
+        let Some(SchemaView::AvdDesignRoot(schema)) = store.get(avdschema::SchemaName::AvdDesign)
+        else {
             panic!("eos_config should be a dictionary")
         };
         let doc = parse_single_document(
             "
-dynamic:
+node_type_keys:
   - key: one
   - key: two
 key2: value
+one: 1
+two: 2
 ",
         );
 
-        let dynamic_keys = resolve_dynamic_keys(schema, (&doc.value).as_mapping().unwrap(), None);
+        let dynamic_keys = resolve_root_keys(schema, (&doc.value).as_mapping().unwrap(), None);
 
-        assert_eq!(schema.keys().count() + dynamic_keys.len(), 4);
-        assert!(schema.key("key2").is_some());
-        assert!(schema.key("dynamic").is_some());
+        assert_eq!(schema.dict().keys().count() + dynamic_keys.len(), 4);
+        assert!(schema.dict().key("key2").is_some());
+        assert!(schema.dict().key("node_type_keys").is_some());
         assert!(dynamic_keys.contains_key("one"));
         assert!(dynamic_keys.contains_key("two"));
     }
@@ -394,7 +410,7 @@ key2: value
         let store = test_store();
         let doc = parse_single_document(
             "
-dynamic:
+node_type_keys:
   - key: one
   - key: two
 key2: value
@@ -402,12 +418,17 @@ key2: value
         );
 
         let root = store
-            .get_schema_from_path("eos_config", &[], &doc.value, None)
+            .get_schema_from_path(avdschema::SchemaName::AvdDesign, &[], &doc.value, None)
             .unwrap();
-        assert!(matches!(root, Some(SchemaView::Dict(_))));
+        assert!(matches!(root, Some(SchemaView::AvdDesignRoot(_))));
 
         let static_key = store
-            .get_schema_from_path("eos_config", &["key2".to_owned()], &doc.value, None)
+            .get_schema_from_path(
+                avdschema::SchemaName::AvdDesign,
+                &["key2".to_owned()],
+                &doc.value,
+                None,
+            )
             .unwrap();
         let Some(SchemaView::Str(static_key)) = static_key else {
             panic!("key2 should be a string")
@@ -415,7 +436,12 @@ key2: value
         assert_eq!(static_key.common().description(), Some("this is from key2"));
 
         let dynamic_key = store
-            .get_schema_from_path("eos_config", &["two".to_owned()], &doc.value, None)
+            .get_schema_from_path(
+                avdschema::SchemaName::AvdDesign,
+                &["two".to_owned()],
+                &doc.value,
+                None,
+            )
             .unwrap();
         let Some(SchemaView::Int(dynamic_key)) = dynamic_key else {
             panic!("two should be a dynamic integer key")

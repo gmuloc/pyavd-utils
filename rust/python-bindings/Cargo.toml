@@ -3,6 +3,7 @@ name = "python-bindings"
 version.workspace = true
 edition = "2024"
 license.workspace = true
+rust-version.workspace = true
 
 [lints]
 workspace = true
@@ -12,19 +13,20 @@ pyo3-build-config = { workspace = true }
 
 [dev-dependencies]
 avdschema = { path = "../avdschema", features = ["dump_load_files"] }
-criterion = { version = "=0.8.2" }
+criterion = { workspace = true }
 getrandom = { version = "0.4", default-features = false }
 test_schema_store = { path = "../test_schema_store" }
 
 [dependencies]
+derive_more = { workspace = true, features = ["from"] }
 avdschema = { path = "../avdschema", default-features = false, features = [
     "mmap",
+    "python",
     "regex-perf",
 ] }
-derive_more = { workspace = true, features = ["from"] }
 log = { workspace = true }
 passwords = { path = "../passwords", default-features = false, optional = true }
-pyo3 = { workspace = true, features = ["abi3-py310"] }
+pyo3 = { workspace = true, features = ["abi3-py311"] }
 pyo3-log = { workspace = true }
 serde_json = { workspace = true, features = [
     "arbitrary_precision",
